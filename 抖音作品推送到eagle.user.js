@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.0
+// @version         2.5.1
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -39,8 +39,8 @@
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
  *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片有两种呈现方式可选：
  *    「灰底提示」= 卡片变灰底小牌（布局不动，最稳，默认）；
- *    「收起（实验）」= 卡片直接不占位，剩下的作品往前排（若滚动出现空白/错位，
- *    切回灰底提示）。筛选激活时「全选 / 反选」只作用于可见作品，
+ *    「收起（实验）」= 卡片连同它所在的列表项（li）一起收起，剩下的作品往前补位
+ *    （若滚动出现空白/错位，切回灰底提示）。筛选激活时「全选 / 反选」只作用于可见作品，
  *    统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
@@ -7932,8 +7932,11 @@ return (${body})`
         'display:inline-flex;align-items:center;justify-content:center;height:27px;padding:0 10px;box-sizing:border-box;' +
         'border-radius:999px;background:#2b2b2d;border:1px solid rgba(255,255,255,0.35);color:#fff;' +
         'font-size:12px;font-family:sans-serif;white-space:nowrap;pointer-events:none;}' +
-        // 压缩模式：整卡移出布局流，剩下的卡片自然往前排（虚拟滚动下可能留白，实验性）
-        '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}';
+        // 压缩模式：整卡移出布局流。注意抖音作者主页每张卡是 ul > li(inline-block) > div > a，
+        // 只藏 a 的话那个 li 仍按列宽占位（实测 240px 宽、0 高），剩下的卡片就不会往前补；
+        // 所以连带把卡片最近的 li 也设成 display:none（.dy-dl-feed-filtered-item）
+        '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}' +
+        '.dy-dl-feed-filtered-item{display:none !important;}';
       document.head.appendChild(style);
     }
     /** 筛选提示文案（两组叠加时拼一起，如「筛选：仅看视频 · 未推送」） */
@@ -7946,15 +7949,30 @@ return (${body})`
       else if (status === 'unpushed') parts.push('未推送');
       return '筛选：' + parts.join(' · ');
     }
+    /** 取卡片所在的列表项（抖音作者主页卡片是 ul > li(inline-block) > div > a；li 会被滚动复用），取不到返回 null */
+    _filterItemOf(card) {
+      try {
+        return card && card.closest ? card.closest('li') : null;
+      } catch (err) {
+        return null;
+      }
+    }
     /**
      * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中按呈现模式处理 ——
      * ghost 模式加隐藏类（灰底 + 提示文案，不删节点不动布局），compact 模式额外加
-     * dy-dl-feed-compact（display:none，整卡移出布局流）；筛选关闭时清理所有痕迹。
+     * dy-dl-feed-compact（整卡 display:none）；筛选关闭时清理所有痕迹。
      */
     applyFeedFilterToCard(card, maskEl) {
       try {
+        const item = this._filterItemOf(card);
+        const setItemHidden = (hidden) => {
+          if (!item || !item.classList) return;
+          if (hidden) item.classList.add('dy-dl-feed-filtered-item');
+          else item.classList.remove('dy-dl-feed-filtered-item');
+        };
         if (!feedFilter.isActive()) {
           card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
+          setItemHidden(false);
           const oldTip = maskEl.querySelector('.dy-dl-feed-filter-tip');
           if (oldTip) oldTip.remove();
           return true;
@@ -7971,18 +7989,24 @@ return (${body})`
         let tip = maskEl.querySelector('.dy-dl-feed-filter-tip');
         if (visible) {
           card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
+          setItemHidden(false);
           if (tip) tip.remove();
         } else {
           this._ensureFilterStyle();
           card.classList.add('dy-dl-feed-filtered');
           if (fMode === 'compact') {
-            // 直接收起：整卡 display:none，灰底/提示都用不上（数量看统计行「隐藏 K」）
+            // 直接收起：卡片和它所在的 li 一起 display:none，li 退出行内流后剩下的卡片自然往前补位；
+            // 灰底/提示都用不上（数量看统计行「隐藏 K」）
             card.classList.add('dy-dl-feed-compact');
+            setItemHidden(true);
             if (tip) tip.remove();
-          } else if (!tip) {
-            tip = document.createElement('div');
-            tip.className = 'dy-dl-feed-filter-tip';
-            maskEl.appendChild(tip);
+          } else {
+            setItemHidden(false);
+            if (!tip) {
+              tip = document.createElement('div');
+              tip.className = 'dy-dl-feed-filter-tip';
+              maskEl.appendChild(tip);
+            }
           }
           if (tip) tip.textContent = this._filterTipText();
         }

@@ -940,6 +940,7 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
     ['压缩模式连带收起列表项（li 定宽占位补位修正）', 'dy-dl-feed-filtered-item'],
     ['压缩模式列表项 CSS 规则', '.dy-dl-feed-filtered-item{display:none !important;}'],
     ['列表项查找方法', '_filterItemOf(card) {'],
+    ['关闭功能时清理筛选痕迹', 'clearFeedFilterResidue() {'],
     ['呈现方式开关：灰底提示', "'灰底提示'"],
     ['呈现方式开关：收起（实验）', "'收起（实验）'"],
     ['调试入口 __dyPush.filter', 'filter: {'],

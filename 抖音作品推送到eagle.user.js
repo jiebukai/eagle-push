@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.1
+// @version         2.5.2
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -7314,6 +7314,9 @@ return (${body})`
     _on_config_change() {
       this._sync_shortcut_labels();
       this._sync_feed_cards();
+      // 功能关闭（或面板被关掉）时，把筛选留下的痕迹一并清掉：
+      // 否则被收起的列表项会一直是 display:none，那些卡片就再也回不来了
+      if (!Config.global.features.enable_profile_downloader) this.clearFeedFilterResidue();
     }
     /** 同步播放器菜单中的快捷键提示 */
     _sync_shortcut_labels() {
@@ -7639,6 +7642,16 @@ return (${body})`
       const dom = card.querySelector('.' + this.feed_card_selector_cls);
       if (!Config.global.features.enable_profile_downloader) {
         dom?.remove();
+        // 关闭主页下载器时把这张卡片上的筛选痕迹一起清掉（否则收起的 li 会永久隐藏）
+        try {
+          card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
+          const item = this._filterItemOf(card);
+          if (item && item.classList) item.classList.remove('dy-dl-feed-filtered-item');
+          const tip = card.querySelector('.dy-dl-feed-filter-tip');
+          if (tip) tip.remove();
+        } catch (err) {
+          /* 忽略 */
+        }
         return;
       } else if (dom) {
         // 卡片被虚拟滚动复用时，awemeId 可能已经变了 —— 必须重算「已推送」标记
@@ -7948,6 +7961,20 @@ return (${body})`
       if (status === 'pushed') parts.push('已推送');
       else if (status === 'unpushed') parts.push('未推送');
       return '筛选：' + parts.join(' · ');
+    }
+    /** 清掉页面上所有筛选痕迹（关闭主页下载器、或用户关掉面板时兜底，避免卡片被永久隐藏） */
+    clearFeedFilterResidue() {
+      try {
+        document
+          .querySelectorAll('.dy-dl-feed-filtered-item')
+          .forEach((el) => el.classList.remove('dy-dl-feed-filtered-item'));
+        document
+          .querySelectorAll('.dy-dl-feed-filtered')
+          .forEach((el) => el.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact'));
+        document.querySelectorAll('.dy-dl-feed-filter-tip').forEach((el) => el.remove());
+      } catch (err) {
+        console.warn('[dy-dl] 清理筛选痕迹失败', err);
+      }
     }
     /** 取卡片所在的列表项（抖音作者主页卡片是 ul > li(inline-block) > div > a；li 会被滚动复用），取不到返回 null */
     _filterItemOf(card) {

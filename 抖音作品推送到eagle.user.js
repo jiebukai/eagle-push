@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.3.4
+// @version         2.4.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -36,6 +36,10 @@
  * 3. 设置 → 下载器配置 → 类型选「Eagle」：填写 Eagle 服务地址
  *    （默认 http://127.0.0.1:41595）、选择目标文件夹与标签。
  *    未选择标签时，素材不会写入任何标签。
+ * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
+ *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片变成灰底小牌（布局不动，
+ *    不参与点选与框选），再点「全部」恢复；筛选激活时「全选 / 反选」只作用于
+ *    可见作品，统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
  * - Eagle 侧调用 /api/item/addFromURL（Eagle 4.0 桌面版）或 /api/v2/item/add，
@@ -6959,6 +6963,53 @@ return (${body})`
       return root;
     }
   }
+  // ─── src/core/feedFilter.ts · 主页作品筛选（仅看视频/图文、已推送/未推送）───
+  // 两组筛选可叠加：类型（全部/视频/图文）× 推送状态（全部/已推送/未推送）。
+  // 状态持久化到 localStorage，刷新页面后仍生效；重置入口在面板 chips 与 __dyPush.filter.reset()。
+  var FEED_FILTER_KEY = 'dy-dl-feed-filter';
+  var feedFilter = {
+    state: { type: 'all', status: 'all' },
+    /** 最近一次全量筛选的可见作品 id 集合（筛选未激活时为 null） */
+    visibleIds: null,
+    /** 最近一次全量筛选的隐藏卡片数（筛选未激活时为 0） */
+    hiddenCount: 0,
+    events: new Emitter(),
+    load() {
+      try {
+        const raw = localStorage.getItem(FEED_FILTER_KEY);
+        if (raw) {
+          const saved = JSON.parse(raw) || {};
+          if (saved.type === 'video' || saved.type === 'note') this.state.type = saved.type;
+          if (saved.status === 'pushed' || saved.status === 'unpushed') this.state.status = saved.status;
+        }
+      } catch (err) {
+        console.warn('[dy-dl] 读取筛选状态失败', err);
+      }
+      return this.state;
+    },
+    save() {
+      try {
+        localStorage.setItem(FEED_FILTER_KEY, JSON.stringify(this.state));
+      } catch (err) {
+        console.warn('[dy-dl] 保存筛选状态失败', err);
+      }
+    },
+    set(patch) {
+      const next = { ...this.state, ...patch };
+      if (next.type !== this.state.type || next.status !== this.state.status) {
+        this.state = next;
+        this.save();
+        this.events.emit('change');
+      }
+    },
+    reset() {
+      this.set({ type: 'all', status: 'all' });
+    },
+    isActive() {
+      return this.state.type !== 'all' || this.state.status !== 'all';
+    }
+  };
+  feedFilter.load();
   // ─── src/core/ProfileDataService.ts · 作者主页作品数据 ──────────────
   class ProfileDataService {
     constructor() {
@@ -6991,6 +7042,24 @@ return (${body})`
       }
       const awemeId = ProfileDataService.getAwemeIdFromHref(card.getAttribute('href') || '');
       return awemeId ? this.feedMediaCache.get(awemeId) || null : null;
+    }
+    /**
+     * 筛选用：卡片的作品类型（'video' 视频竖流 / 'note' 图文笔记），解析不出返回 ''。
+     * href 优先（卡片本身就是 <a>，路由一定带 /video/ 或 /note/），fiber 里的 images/video 字段兜底。
+     */
+    getFeedMediaType(card) {
+      try {
+        const href = card.getAttribute('href') || '';
+        if (href.includes('/note/')) return 'note';
+        if (href.includes('/video/')) return 'video';
+        const media = this._extractFeedMedia(card);
+        if (!media) return '';
+        if (Array.isArray(media.images) && media.images.length > 0) return 'note';
+        if (media.video) return 'video';
+        return '';
+      } catch (err) {
+        return '';
+      }
     }
     collectCurrentFeedMedia() {
       const medias = [];
@@ -7208,7 +7277,10 @@ return (${body})`
       this._marquee = null;
       this._lastClickedAwemeId = '';
       this._suppressCardClickUntil = 0;
+      this._filterApplyTimer = null;
       Config.global.events.on('config_change', this._on_config_change.bind(this));
+      // 筛选条件变化时全量重算隐藏层（chip 点击 / 首次加载都走这里）
+      feedFilter.events.on('change', () => this.applyFeedFilter());
     }
     /**
      * 渲染 HTML 字符串为 DOM 元素
@@ -7541,6 +7613,9 @@ return (${body})`
           const media = this.profilePageHandler.dataService._extractFeedMedia(card);
           if (media && String(media.awemeId) === id) {
             this._refreshPushedBadge(card, maskEl);
+            // 推送成功后这件作品可能从「未推送」筛选里掉出去，重算一次
+            this.applyFeedFilterToCard(card, maskEl);
+            this._scheduleApplyFilter();
             n += 1;
           }
         });
@@ -7559,6 +7634,9 @@ return (${body})`
       } else if (dom) {
         // 卡片被虚拟滚动复用时，awemeId 可能已经变了 —— 必须重算「已推送」标记
         this._refreshPushedBadge(card, dom);
+        // 复用后的卡片类型/推送状态也可能变了，同步重算筛选（并触发一次节流的全量计数）
+        this.applyFeedFilterToCard(card, dom);
+        this._scheduleApplyFilter();
         return;
       }
       const media = this.profilePageHandler.dataService._extractFeedMedia(card);
@@ -7581,6 +7659,7 @@ return (${body})`
         touchAction: 'manipulation'
       });
       const badgeGroup = document.createElement('div');
+      badgeGroup.className = 'dy-dl-feed-badge-group';
       Object.assign(badgeGroup.style, {
         position: 'absolute',
         top: '10px',
@@ -7734,6 +7813,8 @@ return (${body})`
       const toggle = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        // 被筛选隐藏的卡片不响应选择（看不见的卡不该被选）
+        if (card.classList.contains('dy-dl-feed-filtered')) return;
         // 框选刚结束时浏览器还会补一个 click，这里忽略，避免顺带切换一张卡
         if (Date.now() < (this._suppressCardClickUntil || 0)) return;
         const dm = this.profilePageHandler.downloadManager;
@@ -7760,6 +7841,9 @@ return (${body})`
       render();
       this.profilePageHandler.downloadManager.on('countsUpdated', render);
       this.profilePageHandler.downloadManager.on('stateChanged', render);
+      // 新卡片挂好后立即应用一次筛选（并触发一次节流的全量计数）
+      this.applyFeedFilterToCard(card, mask);
+      this._scheduleApplyFilter();
     }
     /**
      * 作者主页的批量选择：拖拽框选 + Shift 连选。
@@ -7790,6 +7874,8 @@ return (${body})`
         document.querySelectorAll('.' + this.feed_card_selector_cls).forEach((maskEl) => {
           const card = maskEl.parentElement;
           if (!card) return;
+          // 被筛选隐藏的卡片不参与框选 / Shift 连选（看不见的不选）
+          if (card.classList.contains('dy-dl-feed-filtered')) return;
           // 选择层上缓存过 awemeId 就直接用，没缓存才解析一次（虚拟滚动复用时 _refreshPushedBadge 会刷新它）
           let id = maskEl.__dyAwemeId ? String(maskEl.__dyAwemeId) : '';
           if (!id) {
@@ -7822,6 +7908,108 @@ return (${body})`
         'body.dy-dl-marquee-active{cursor:crosshair !important;user-select:none !important;' +
         '-webkit-user-select:none !important;}';
       document.head.appendChild(style);
+    }
+    /** 筛选隐藏层样式（style 标签只注入一次；隐藏层=visibility，布局完全不动，虚拟滚动零风险） */
+    _ensureFilterStyle() {
+      if (document.getElementById('dy-dl-feed-filter-style')) return;
+      const style = document.createElement('style');
+      style.id = 'dy-dl-feed-filter-style';
+      style.textContent =
+        // 隐藏卡片本体内容，但保留选择层（灰底 + 提示文案）
+        '.dy-dl-feed-filtered > *:not(.dy-dl-feed-selector){visibility:hidden !important;}' +
+        '.dy-dl-feed-filtered .dy-dl-feed-selector{background:rgba(128,128,128,0.18) !important;}' +
+        '.dy-dl-feed-filtered .dy-dl-feed-selector .dy-dl-feed-badge-group{display:none !important;}' +
+        '.dy-dl-feed-filter-tip{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);' +
+        'display:inline-flex;align-items:center;justify-content:center;height:27px;padding:0 10px;box-sizing:border-box;' +
+        'border-radius:999px;background:#2b2b2d;border:1px solid rgba(255,255,255,0.35);color:#fff;' +
+        'font-size:12px;font-family:sans-serif;white-space:nowrap;pointer-events:none;}';
+      document.head.appendChild(style);
+    }
+    /** 筛选提示文案（两组叠加时拼一起，如「筛选：仅看视频 · 未推送」） */
+    _filterTipText() {
+      const parts = [];
+      const {type, status} = feedFilter.state;
+      if (type === 'video') parts.push('仅看视频');
+      else if (type === 'note') parts.push('仅看图文');
+      if (status === 'pushed') parts.push('已推送');
+      else if (status === 'unpushed') parts.push('未推送');
+      return '筛选：' + parts.join(' · ');
+    }
+    /**
+     * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中加隐藏类
+     * （灰底 + 提示文案，不删节点不动布局）；筛选关闭时清理所有痕迹。
+     */
+    applyFeedFilterToCard(card, maskEl) {
+      try {
+        if (!feedFilter.isActive()) {
+          card.classList.remove('dy-dl-feed-filtered');
+          const oldTip = maskEl.querySelector('.dy-dl-feed-filter-tip');
+          if (oldTip) oldTip.remove();
+          return true;
+        }
+        const media = this.profilePageHandler.dataService._extractFeedMedia(card);
+        const awemeId = media && media.awemeId ? String(media.awemeId) : maskEl.__dyAwemeId ? String(maskEl.__dyAwemeId) : '';
+        if (awemeId) maskEl.__dyAwemeId = awemeId;
+        const type = this.profilePageHandler.dataService.getFeedMediaType(card);
+        const rec = awemeId ? PushHistory.get(awemeId) : null;
+        const {type: fType, status: fStatus} = feedFilter.state;
+        const typeOk = fType === 'all' || (type !== '' && type === fType);
+        const statusOk = fStatus === 'all' || (fStatus === 'pushed' ? !!rec : !rec);
+        const visible = typeOk && statusOk;
+        let tip = maskEl.querySelector('.dy-dl-feed-filter-tip');
+        if (visible) {
+          card.classList.remove('dy-dl-feed-filtered');
+          if (tip) tip.remove();
+        } else {
+          this._ensureFilterStyle();
+          card.classList.add('dy-dl-feed-filtered');
+          if (!tip) {
+            tip = document.createElement('div');
+            tip.className = 'dy-dl-feed-filter-tip';
+            maskEl.appendChild(tip);
+          }
+          tip.textContent = this._filterTipText();
+        }
+        return visible;
+      } catch (err) {
+        // 出错时按可见处理，避免异常把整页卡片都藏掉
+        console.warn('[dy-dl] 筛选卡片失败', err);
+        return true;
+      }
+    }
+    /** 全量重算筛选：重建可见集合与隐藏计数，并通知面板刷新（chip 点击 / 节流回调都走这里） */
+    applyFeedFilter() {
+      const visibleIds = new Set();
+      let hiddenCount = 0;
+      try {
+        document.querySelectorAll('.' + this.feed_card_selector_cls).forEach((maskEl) => {
+          const card = maskEl.parentElement;
+          if (!card) return;
+          const visible = this.applyFeedFilterToCard(card, maskEl);
+          if (visible) {
+            const id = maskEl.__dyAwemeId ? String(maskEl.__dyAwemeId) : '';
+            if (id) visibleIds.add(id);
+          } else {
+            hiddenCount += 1;
+          }
+        });
+      } catch (err) {
+        console.warn('[dy-dl] 应用筛选失败', err);
+      }
+      feedFilter.visibleIds = feedFilter.isActive() ? visibleIds : null;
+      feedFilter.hiddenCount = feedFilter.isActive() ? hiddenCount : 0;
+      feedFilter.events.emit('applied', {
+        visible: visibleIds.size,
+        hidden: feedFilter.hiddenCount
+      });
+    }
+    /** 节流的全量重算：虚拟滚动批量出卡片时，200ms 内只做一次全量计数 */
+    _scheduleApplyFilter() {
+      if (this._filterApplyTimer) return;
+      this._filterApplyTimer = setTimeout(() => {
+        this._filterApplyTimer = null;
+        this.applyFeedFilter();
+      }, 200);
     }
     /** 框选矩形（视口坐标） */
     _marqueeRect(state, x2, y2) {
@@ -10943,6 +11131,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     useEffect(() => {
       setConcurrency(snap.concurrency || 1);
     }, [snap.concurrency]);
+    // ── 主页筛选 chips：条件变化重渲染、全量重算后刷新「可见/隐藏」计数 ──
+    const [feedFilterState, setFeedFilterState] = useState({ ...feedFilter.state });
+    const [filterStat, setFilterStat] = useState({ visible: 0, hidden: 0 });
+    useEffect(() => {
+      const offChange = feedFilter.events.on('change', () => setFeedFilterState({ ...feedFilter.state }));
+      const offApplied = feedFilter.events.on('applied', (stat) => setFilterStat(stat || { visible: 0, hidden: 0 }));
+      return () => {
+        offChange();
+        offApplied();
+      };
+    }, []);
     // ── Eagle 推送目标：点按钮开弹层选择，选择后写入配置并持久化 ──
     const eagleCfg = () => (Config.global.features.downloader_config || {}).eagle || {};
     const [, setEagleTick] = useState(0);
@@ -11139,6 +11338,61 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                   }),
                   jsx('span', {
                     children: ['失败 ', snap.counts.failed + snap.counts.coverFailed]
+                  }),
+                  feedFilter.isActive() &&
+                    jsx('span', {
+                      children: ['可见 ', filterStat.visible, ' / 隐藏 ', filterStat.hidden]
+                    })
+                ]
+              }),
+              jsx('div', {
+                className: floatingPanelEagleStyles.eagleBox,
+                children: [
+                  jsx('div', {
+                    className: floatingPanelEagleStyles.eagleHead,
+                    children: ['主页筛选']
+                  }),
+                  jsx('div', {
+                    className: floatingPanelEagleStyles.eagleRow,
+                    children: [
+                      ['全部', 'all'],
+                      ['视频', 'video'],
+                      ['图文', 'note']
+                    ].map(([label, value]) =>
+                      jsx(
+                        'button',
+                        {
+                          key: value,
+                          className:
+                            floatingPanelEagleStyles.miniBtn +
+                            (feedFilterState.type === value ? ' ' + floatingPanelEagleStyles.miniBtnOn : ''),
+                          onClick: () => feedFilter.set({ type: value }),
+                          children: (feedFilterState.type === value ? '✓ ' : '') + label
+                        },
+                        'type-' + value
+                      )
+                    )
+                  }),
+                  jsx('div', {
+                    className: floatingPanelEagleStyles.eagleRow + ' ' + floatingPanelEagleStyles.eagleRowSecond,
+                    children: [
+                      ['全部', 'all'],
+                      ['已推送', 'pushed'],
+                      ['未推送', 'unpushed']
+                    ].map(([label, value]) =>
+                      jsx(
+                        'button',
+                        {
+                          key: value,
+                          className:
+                            floatingPanelEagleStyles.miniBtn +
+                            (feedFilterState.status === value ? ' ' + floatingPanelEagleStyles.miniBtnOn : ''),
+                          onClick: () => feedFilter.set({ status: value }),
+                          children: (feedFilterState.status === value ? '✓ ' : '') + label
+                        },
+                        'status-' + value
+                      )
+                    )
                   })
                 ]
               }),
@@ -11197,13 +11451,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                   }),
                   jsx('button', {
                     className: floatingPanelStyles.btn,
-                    onClick: () => downloadManager.markSelectAll(!downloadManager.isSelectAll()),
-                    children: downloadManager.isSelectAll() ? '取消全选' : '全选'
+                    onClick: () => {
+                      // 筛选激活时只全选可见（未命中）的作品，不动被隐藏的
+                      if (feedFilter.isActive() && feedFilter.visibleIds) {
+                        downloadManager.markSelectMany(Array.from(feedFilter.visibleIds), true);
+                      } else {
+                        downloadManager.markSelectAll(!downloadManager.isSelectAll());
+                      }
+                    },
+                    children:
+                      feedFilter.isActive() && feedFilter.visibleIds
+                        ? '全选可见'
+                        : downloadManager.isSelectAll()
+                          ? '取消全选'
+                          : '全选'
                   }),
                   jsx('button', {
                     className: floatingPanelStyles.btn,
-                    onClick: () => downloadManager.invertSelection(),
-                    title: '把已选和未选对调（以当前已发现的作品为全集）',
+                    onClick: () => {
+                      // 筛选激活时反选只以「可见且未选中」为新选择集，被隐藏的保持不动
+                      if (feedFilter.isActive() && feedFilter.visibleIds) {
+                        const target = Array.from(feedFilter.visibleIds).filter(
+                          (id) => !downloadManager.selectedIds.has(id)
+                        );
+                        downloadManager.setSelection(target);
+                      } else {
+                        downloadManager.invertSelection();
+                      }
+                    },
+                    title: feedFilter.isActive() ? '把可见作品里未选中的选上、已选中的取消（被隐藏的不动）' : '把已选和未选对调（以当前已发现的作品为全集）',
                     children: '反选'
                   }),
                   jsx('button', {
@@ -12086,6 +12362,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       },
       pickInRect: (cards, rect) => pickCardsInRect(cards, rect),
       rangeOfIds: (ids, from, to) => rangeOfIds(ids, from, to)
+    },
+    /** 调试用：主页作品筛选（仅看视频/图文、已推送/未推送） */
+    filter: {
+      get: () => ({ ...feedFilter.state }),
+      set: (patch) => feedFilter.set(patch),
+      reset: () => feedFilter.reset(),
+      isActive: () => feedFilter.isActive(),
+      visibleIds: () => (feedFilter.visibleIds ? Array.from(feedFilter.visibleIds) : null),
+      /** 立即全量重算（正常情况下卡片挂载/筛选变化会自动应用） */
+      apply: () => domPatcher.applyFeedFilter()
     }
   };
   // 注意：脚本声明了 @grant，Tampermonkey 会把它放进沙箱运行 —— 此时脚本里的 window
@@ -12114,6 +12400,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         m ? m.size : 0,
         '条（控制台查询：document.documentElement.__dyPush.list()）'
       );
+      // 记录层是异步就绪的：在此之前按 localStorage 恢复的「已推送/未推送」筛选可能不准，
+      // 这里补一次全量重算（domPatcher 在 index 区创建，可能还没建好，故用可选链）
+      try {
+        domPatcher?.applyFeedFilter?.();
+      } catch (err) {
+        console.warn('[dy-dl] 推送记录就绪后重算筛选失败', err);
+      }
     })
     .catch(() => {});
   class ProfileDownloadState {

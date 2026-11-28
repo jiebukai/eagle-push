@@ -823,6 +823,52 @@ test('严格顺序：Eagle 的 size 一直是 0 时也不能把整批卡在「�
   assert.ok(state.lookupCalls >= 2, '应查询过（实际 ' + state.lookupCalls + ' 次）');
 });
 
+test('主页筛选：条件叠加 / 全量重算 / 重置', () => {
+  const sb = runUserscript();
+  const filter = sb.__dyPush.filter;
+  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all' });
+  assert.equal(filter.isActive(), false);
+  filter.set({ type: 'video' });
+  assert.equal(filter.isActive(), true);
+  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'all' });
+  // 两组条件可叠加（类型 × 推送状态）
+  filter.set({ status: 'unpushed' });
+  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'unpushed' });
+  // DOM stub 里没有卡片，全量重算应算成功、可见集合为空
+  filter.apply();
+  assert.equal(filter.visibleIds().length, 0);
+  filter.reset();
+  assert.equal(filter.isActive(), false);
+  assert.equal(filter.visibleIds(), null, '筛选关闭后可见集合应清空为 null');
+  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all' });
+});
+
+test('主页筛选：刷新后从 localStorage 恢复上次选择', () => {
+  const sb = runUserscript({
+    ls: { 'dy-dl-feed-filter': JSON.stringify({ type: 'note', status: 'pushed' }) },
+  });
+  assert.deepEqual({ ...sb.__dyPush.filter.get() }, { type: 'note', status: 'pushed' });
+  assert.equal(sb.__dyPush.filter.isActive(), true);
+  // 存储里是非法值时回退到「全部」，不影响页面
+  const sb2 = runUserscript({
+    ls: { 'dy-dl-feed-filter': JSON.stringify({ type: 'bogus', status: 'nope' }) },
+  });
+  assert.deepEqual({ ...sb2.__dyPush.filter.get() }, { type: 'all', status: 'all' });
+});
+
+test('作品类型判定：href 含 /note/ 为图文、/video/ 为视频、解析不出为空', () => {
+  const sb = runUserscript();
+  const ds = sb.__dyPush.downloadManager().dataService;
+  const cardVideo = sb.document.createElement('a');
+  cardVideo.setAttribute('href', '/video/7300000000000000001');
+  assert.equal(ds.getFeedMediaType(cardVideo), 'video');
+  const cardNote = sb.document.createElement('a');
+  cardNote.setAttribute('href', '/note/7300000000000000002?modal_id=1');
+  assert.equal(ds.getFeedMediaType(cardNote), 'note');
+  const cardUnknown = sb.document.createElement('a');
+  assert.equal(ds.getFeedMediaType(cardUnknown), '');
+});
+
 test('源码关键片段完整性（防止补丁误删既有代码）', () => {
   const code = readFileSync(ARTIFACT, 'utf8');
   // 脚本是手写源码风格，换行 / 缩进 / 引号都会随格式化变化，比对前统一压平
@@ -860,6 +906,14 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
     ['Eagle 推送强制串行（保证入库顺序）', 'this._concurrency = isEagleJob ? 1 : this._normalizeConcurrency(concurrency);'],
     ['严格顺序：等待素材入库', 'static async waitUntilIndexed(client, task, options = {}) {'],
     ['严格顺序配置项', 'strictOrder: e.push_strict_order === true'],
+    ['主页筛选状态键', "var FEED_FILTER_KEY = 'dy-dl-feed-filter';"],
+    ['作品类型判定（筛选依据）', 'getFeedMediaType(card) {'],
+    ['筛选隐藏类名', 'dy-dl-feed-filtered'],
+    ['筛选提示徽标类名', 'dy-dl-feed-filter-tip'],
+    ['隐藏层只藏内容、保留选择层', '.dy-dl-feed-filtered > *:not(.dy-dl-feed-selector){visibility:hidden !important;}'],
+    ['筛选激活时统计「可见/隐藏」', "'可见 '"],
+    ['筛选下的全选文案', "'全选可见'"],
+    ['调试入口 __dyPush.filter', 'filter: {'],
   ];
   const missing = REQUIRED.filter(([, frag]) => !haystack.includes(flatten(frag))).map(([label]) => label);
   assert.deepEqual(missing, [], '源码缺少关键片段：' + missing.join('、'));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.3
+// @version         2.5.4
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -37,8 +37,9 @@
  *    （默认 http://127.0.0.1:41595）、选择目标文件夹与标签。
  *    未选择标签时，素材不会写入任何标签。
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
- *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片连同它所在的列表项（li）一起收起，
- *    剩下的作品往前补位；面板上的「恢复显示 / 保持收起」决定关掉面板时要不要把它们放回来。
+ *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片连同它外层的每一层包裹一起收起，
+ *    那一格彻底退出排版，剩下的作品自然往前补位、不留空格；面板上的「恢复显示 /
+ *    保持收起」决定关掉面板时要不要把它们放回来。
  *    筛选激活时「全选 / 反选」只作用于可见作品，统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
@@ -7651,8 +7652,9 @@ return (${body})`
         if (feedFilter.state.closeRestore !== false) {
           try {
             card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
-            const item = this._filterItemOf(card);
-            if (item && item.classList) item.classList.remove('dy-dl-feed-filtered-item');
+            this._filterItemChain(card).forEach((item) => {
+              if (item && item.classList) item.classList.remove('dy-dl-feed-filtered-item');
+            });
             const tip = card.querySelector('.dy-dl-feed-filter-tip');
             if (tip) tip.remove();
           } catch (err) {
@@ -7984,38 +7986,38 @@ return (${body})`
       }
     }
     /**
-     * 取卡片所在的列表项（收起模式要连它一起藏才补位）。抖音作者主页多数是
-     * ul > li(inline-block 定宽) > div > a，但也存在没有 li 的区块，所以不写死 li：
-     * 从卡片往上找「里面只装这一张卡、父节点里还有别的卡」的那一层，它就是列表项。
-     * 卡片本身直接挂在列表容器上时返回 null（藏卡片自己就够了）。
+     * 取卡片到列表容器之间的「只装这一张卡」的所有祖先层。收起模式必须把这些层一起藏：
+     * 抖音作者主页的卡片外层往往不止一层包裹（卡片 div > 定宽格 div > 行内块 li），
+     * 只藏卡片、甚至只藏最内一层，剩下的那层仍带着宽度占位，那一格就变成空白，
+     * 后面的卡片也顶不上来，看起来就是「缺位」。内部出现第二张卡即视为列表容器并停止。
+     * 卡片直接挂在列表容器上时返回空数组（藏卡片自己就够补位了）。
      */
-    _filterItemOf(card) {
+    _filterItemChain(card) {
+      const chain = [];
       try {
-        if (!card || !card.parentElement) return null;
-        const cardRect = card.getBoundingClientRect ? card.getBoundingClientRect() : null;
-        const cardWidth = (cardRect && cardRect.width) || 0;
+        if (!card || !card.parentElement) return chain;
         let node = card.parentElement;
-        for (let i = 0; i < 5 && node && node.parentElement; i++) {
-          const parent = node.parentElement;
-          const siblings = parent.querySelectorAll
-            ? parent.querySelectorAll(ProfileDataService.FEED_CARD_SELECTOR).length
-            : 0;
+        for (let i = 0; i < 4 && node; i++) {
+          if (node === document.body || node === document.documentElement) break;
           const inside = node.querySelectorAll
             ? node.querySelectorAll(ProfileDataService.FEED_CARD_SELECTOR).length
             : 0;
-          if (siblings > 1 && inside <= 1) {
-            // 列表项宽度应与卡片接近，避免把整行/整块容器当成列表项
-            const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-            const w = (rect && rect.width) || 0;
-            if (!cardWidth || !w || w <= cardWidth * 1.25) return node;
-            return null;
-          }
-          node = parent;
+          if (inside > 1) break;
+          if (!node.classList) break;
+          chain.push(node);
+          node = node.parentElement;
         }
-        return null;
       } catch (err) {
-        return null;
+        /* 结构异常时退化成「只藏卡片」 */
       }
+      return chain;
+    }
+    /**
+     * 取卡片所在的最外层包裹（列表项），供清理痕迹时定位；整条链见 _filterItemChain。
+     */
+    _filterItemOf(card) {
+      const chain = this._filterItemChain(card);
+      return chain.length ? chain[chain.length - 1] : null;
     }
     /**
      * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中按呈现模式处理 ——
@@ -8024,11 +8026,13 @@ return (${body})`
      */
     applyFeedFilterToCard(card, maskEl) {
       try {
-        const item = this._filterItemOf(card);
+        const items = this._filterItemChain(card);
         const setItemHidden = (hidden) => {
-          if (!item || !item.classList) return;
-          if (hidden) item.classList.add('dy-dl-feed-filtered-item');
-          else item.classList.remove('dy-dl-feed-filtered-item');
+          items.forEach((item) => {
+            if (!item || !item.classList) return;
+            if (hidden) item.classList.add('dy-dl-feed-filtered-item');
+            else item.classList.remove('dy-dl-feed-filtered-item');
+          });
         };
         if (!feedFilter.isActive()) {
           card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
@@ -8055,8 +8059,8 @@ return (${body})`
           this._ensureFilterStyle();
           card.classList.add('dy-dl-feed-filtered');
           if (fMode === 'compact') {
-            // 直接收起：卡片和它所在的 li 一起 display:none，li 退出行内流后剩下的卡片自然往前补位；
-            // 灰底/提示都用不上（数量看统计行「隐藏 K」）
+            // 直接收起：卡片连同它外层每一层包裹一起 display:none，那一格退出流后
+            // 同一行后面的卡片自然往前补位；灰底/提示都用不上（数量看统计行「隐藏 K」）
             card.classList.add('dy-dl-feed-compact');
             setItemHidden(true);
             if (tip) tip.remove();

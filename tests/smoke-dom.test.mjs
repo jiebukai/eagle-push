@@ -826,34 +826,56 @@ test('严格顺序：Eagle 的 size 一直是 0 时也不能把整批卡在「�
 test('主页筛选：条件叠加 / 全量重算 / 重置', () => {
   const sb = runUserscript();
   const filter = sb.__dyPush.filter;
-  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all' });
+  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all', mode: 'ghost' });
   assert.equal(filter.isActive(), false);
   filter.set({ type: 'video' });
   assert.equal(filter.isActive(), true);
-  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'all' });
+  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'all', mode: 'ghost' });
   // 两组条件可叠加（类型 × 推送状态）
   filter.set({ status: 'unpushed' });
-  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'unpushed' });
+  assert.deepEqual({ ...filter.get() }, { type: 'video', status: 'unpushed', mode: 'ghost' });
   // DOM stub 里没有卡片，全量重算应算成功、可见集合为空
   filter.apply();
   assert.equal(filter.visibleIds().length, 0);
   filter.reset();
   assert.equal(filter.isActive(), false);
   assert.equal(filter.visibleIds(), null, '筛选关闭后可见集合应清空为 null');
-  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all' });
+  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all', mode: 'ghost' });
+});
+
+test('主页筛选：呈现方式 ghost/compact 可切换并持久化，非法值回退', () => {
+  const sb = runUserscript();
+  const filter = sb.__dyPush.filter;
+  // 只是换呈现方式、不动筛选条件时，不算「筛选激活」
+  filter.set({ mode: 'compact' });
+  assert.deepEqual({ ...filter.get() }, { type: 'all', status: 'all', mode: 'compact' });
+  assert.equal(filter.isActive(), false);
+  // 刷新后恢复
+  const sb2 = runUserscript({
+    ls: {
+      'dy-dl-feed-filter': JSON.stringify({ type: 'note', status: 'unpushed', mode: 'compact' }),
+    },
+  });
+  assert.deepEqual({ ...sb2.__dyPush.filter.get() }, { type: 'note', status: 'unpushed', mode: 'compact' });
+  assert.equal(sb2.__dyPush.filter.isActive(), true);
+  // 非法 mode 回退默认（ghost）
+  const sb3 = runUserscript({
+    ls: { 'dy-dl-feed-filter': JSON.stringify({ type: 'all', status: 'all', mode: 'bogus' }) },
+  });
+  assert.equal(sb3.__dyPush.filter.get().mode, 'ghost');
 });
 
 test('主页筛选：刷新后从 localStorage 恢复上次选择', () => {
   const sb = runUserscript({
     ls: { 'dy-dl-feed-filter': JSON.stringify({ type: 'note', status: 'pushed' }) },
   });
-  assert.deepEqual({ ...sb.__dyPush.filter.get() }, { type: 'note', status: 'pushed' });
+  assert.deepEqual({ ...sb.__dyPush.filter.get() }, { type: 'note', status: 'pushed', mode: 'ghost' });
   assert.equal(sb.__dyPush.filter.isActive(), true);
   // 存储里是非法值时回退到「全部」，不影响页面
   const sb2 = runUserscript({
     ls: { 'dy-dl-feed-filter': JSON.stringify({ type: 'bogus', status: 'nope' }) },
   });
-  assert.deepEqual({ ...sb2.__dyPush.filter.get() }, { type: 'all', status: 'all' });
+  assert.deepEqual({ ...sb2.__dyPush.filter.get() }, { type: 'all', status: 'all', mode: 'ghost' });
 });
 
 test('作品类型判定：href 含 /note/ 为图文、/video/ 为视频、解析不出为空', () => {
@@ -913,6 +935,10 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
     ['隐藏层只藏内容、保留选择层', '.dy-dl-feed-filtered > *:not(.dy-dl-feed-selector){visibility:hidden !important;}'],
     ['筛选激活时统计「可见/隐藏」', "'可见 '"],
     ['筛选下的全选文案', "'全选可见'"],
+    ['压缩模式类名（收起不占位）', 'dy-dl-feed-compact'],
+    ['压缩模式 CSS 规则', '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}'],
+    ['呈现方式开关：灰底提示', "'灰底提示'"],
+    ['呈现方式开关：收起（实验）', "'收起（实验）'"],
     ['调试入口 __dyPush.filter', 'filter: {'],
   ];
   const missing = REQUIRED.filter(([, frag]) => !haystack.includes(flatten(frag))).map(([label]) => label);

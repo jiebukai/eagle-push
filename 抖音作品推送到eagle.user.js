@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.4.0
+// @version         2.5.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -37,9 +37,11 @@
  *    （默认 http://127.0.0.1:41595）、选择目标文件夹与标签。
  *    未选择标签时，素材不会写入任何标签。
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
- *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片变成灰底小牌（布局不动，
- *    不参与点选与框选），再点「全部」恢复；筛选激活时「全选 / 反选」只作用于
- *    可见作品，统计行会显示「可见 M / 隐藏 K」。
+ *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片有两种呈现方式可选：
+ *    「灰底提示」= 卡片变灰底小牌（布局不动，最稳，默认）；
+ *    「收起（实验）」= 卡片直接不占位，剩下的作品往前排（若滚动出现空白/错位，
+ *    切回灰底提示）。筛选激活时「全选 / 反选」只作用于可见作品，
+ *    统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
  * - Eagle 侧调用 /api/item/addFromURL（Eagle 4.0 桌面版）或 /api/v2/item/add，
@@ -6965,10 +6967,12 @@ return (${body})`
   }
   // ─── src/core/feedFilter.ts · 主页作品筛选（仅看视频/图文、已推送/未推送）───
   // 两组筛选可叠加：类型（全部/视频/图文）× 推送状态（全部/已推送/未推送）。
+  // state.mode 是呈现方式：'ghost' = 灰底占位提示（隐藏层，布局不动，默认）；
+  // 'compact' = 直接收起（display:none，剩下的卡片往前排，虚拟滚动下可能留白，实验性）。
   // 状态持久化到 localStorage，刷新页面后仍生效；重置入口在面板 chips 与 __dyPush.filter.reset()。
   var FEED_FILTER_KEY = 'dy-dl-feed-filter';
   var feedFilter = {
-    state: { type: 'all', status: 'all' },
+    state: { type: 'all', status: 'all', mode: 'ghost' },
     /** 最近一次全量筛选的可见作品 id 集合（筛选未激活时为 null） */
     visibleIds: null,
     /** 最近一次全量筛选的隐藏卡片数（筛选未激活时为 0） */
@@ -6981,6 +6985,7 @@ return (${body})`
           const saved = JSON.parse(raw) || {};
           if (saved.type === 'video' || saved.type === 'note') this.state.type = saved.type;
           if (saved.status === 'pushed' || saved.status === 'unpushed') this.state.status = saved.status;
+          if (saved.mode === 'compact') this.state.mode = 'compact';
         }
       } catch (err) {
         console.warn('[dy-dl] 读取筛选状态失败', err);
@@ -6996,7 +7001,11 @@ return (${body})`
     },
     set(patch) {
       const next = { ...this.state, ...patch };
-      if (next.type !== this.state.type || next.status !== this.state.status) {
+      if (
+        next.type !== this.state.type ||
+        next.status !== this.state.status ||
+        next.mode !== this.state.mode
+      ) {
         this.state = next;
         this.save();
         this.events.emit('change');
@@ -7915,14 +7924,16 @@ return (${body})`
       const style = document.createElement('style');
       style.id = 'dy-dl-feed-filter-style';
       style.textContent =
-        // 隐藏卡片本体内容，但保留选择层（灰底 + 提示文案）
+        // 隐藏卡片本体内容，但保留选择层（灰底 + 提示文案）—— ghost 模式
         '.dy-dl-feed-filtered > *:not(.dy-dl-feed-selector){visibility:hidden !important;}' +
         '.dy-dl-feed-filtered .dy-dl-feed-selector{background:rgba(128,128,128,0.18) !important;}' +
         '.dy-dl-feed-filtered .dy-dl-feed-selector .dy-dl-feed-badge-group{display:none !important;}' +
         '.dy-dl-feed-filter-tip{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);' +
         'display:inline-flex;align-items:center;justify-content:center;height:27px;padding:0 10px;box-sizing:border-box;' +
         'border-radius:999px;background:#2b2b2d;border:1px solid rgba(255,255,255,0.35);color:#fff;' +
-        'font-size:12px;font-family:sans-serif;white-space:nowrap;pointer-events:none;}';
+        'font-size:12px;font-family:sans-serif;white-space:nowrap;pointer-events:none;}' +
+        // 压缩模式：整卡移出布局流，剩下的卡片自然往前排（虚拟滚动下可能留白，实验性）
+        '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}';
       document.head.appendChild(style);
     }
     /** 筛选提示文案（两组叠加时拼一起，如「筛选：仅看视频 · 未推送」） */
@@ -7936,13 +7947,14 @@ return (${body})`
       return '筛选：' + parts.join(' · ');
     }
     /**
-     * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中加隐藏类
-     * （灰底 + 提示文案，不删节点不动布局）；筛选关闭时清理所有痕迹。
+     * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中按呈现模式处理 ——
+     * ghost 模式加隐藏类（灰底 + 提示文案，不删节点不动布局），compact 模式额外加
+     * dy-dl-feed-compact（display:none，整卡移出布局流）；筛选关闭时清理所有痕迹。
      */
     applyFeedFilterToCard(card, maskEl) {
       try {
         if (!feedFilter.isActive()) {
-          card.classList.remove('dy-dl-feed-filtered');
+          card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
           const oldTip = maskEl.querySelector('.dy-dl-feed-filter-tip');
           if (oldTip) oldTip.remove();
           return true;
@@ -7952,23 +7964,27 @@ return (${body})`
         if (awemeId) maskEl.__dyAwemeId = awemeId;
         const type = this.profilePageHandler.dataService.getFeedMediaType(card);
         const rec = awemeId ? PushHistory.get(awemeId) : null;
-        const {type: fType, status: fStatus} = feedFilter.state;
+        const {type: fType, status: fStatus, mode: fMode} = feedFilter.state;
         const typeOk = fType === 'all' || (type !== '' && type === fType);
         const statusOk = fStatus === 'all' || (fStatus === 'pushed' ? !!rec : !rec);
         const visible = typeOk && statusOk;
         let tip = maskEl.querySelector('.dy-dl-feed-filter-tip');
         if (visible) {
-          card.classList.remove('dy-dl-feed-filtered');
+          card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
           if (tip) tip.remove();
         } else {
           this._ensureFilterStyle();
           card.classList.add('dy-dl-feed-filtered');
-          if (!tip) {
+          if (fMode === 'compact') {
+            // 直接收起：整卡 display:none，灰底/提示都用不上（数量看统计行「隐藏 K」）
+            card.classList.add('dy-dl-feed-compact');
+            if (tip) tip.remove();
+          } else if (!tip) {
             tip = document.createElement('div');
             tip.className = 'dy-dl-feed-filter-tip';
             maskEl.appendChild(tip);
           }
-          tip.textContent = this._filterTipText();
+          if (tip) tip.textContent = this._filterTipText();
         }
         return visible;
       } catch (err) {
@@ -11391,6 +11407,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                           children: (feedFilterState.status === value ? '✓ ' : '') + label
                         },
                         'status-' + value
+                      )
+                    )
+                  }),
+                  jsx('div', {
+                    className: floatingPanelEagleStyles.eagleRow + ' ' + floatingPanelEagleStyles.eagleRowSecond,
+                    children: [
+                      ['灰底提示', 'ghost'],
+                      ['收起（实验）', 'compact']
+                    ].map(([label, value]) =>
+                      jsx(
+                        'button',
+                        {
+                          key: value,
+                          title:
+                            value === 'ghost'
+                              ? '被筛掉的卡片留着灰块和提示，布局不动（最稳）'
+                              : '被筛掉的卡片直接不占位，剩下的往前排；若滚动出现空白/错位，切回灰底提示',
+                          className:
+                            floatingPanelEagleStyles.miniBtn +
+                            (feedFilterState.mode === value ? ' ' + floatingPanelEagleStyles.miniBtnOn : ''),
+                          onClick: () => feedFilter.set({ mode: value }),
+                          children: (feedFilterState.mode === value ? '✓ ' : '') + label
+                        },
+                        'mode-' + value
                       )
                     )
                   })

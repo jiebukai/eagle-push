@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.2
+// @version         2.5.3
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -37,11 +37,9 @@
  *    （默认 http://127.0.0.1:41595）、选择目标文件夹与标签。
  *    未选择标签时，素材不会写入任何标签。
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
- *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片有两种呈现方式可选：
- *    「灰底提示」= 卡片变灰底小牌（布局不动，最稳，默认）；
- *    「收起（实验）」= 卡片连同它所在的列表项（li）一起收起，剩下的作品往前补位
- *    （若滚动出现空白/错位，切回灰底提示）。筛选激活时「全选 / 反选」只作用于可见作品，
- *    统计行会显示「可见 M / 隐藏 K」。
+ *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片连同它所在的列表项（li）一起收起，
+ *    剩下的作品往前补位；面板上的「恢复显示 / 保持收起」决定关掉面板时要不要把它们放回来。
+ *    筛选激活时「全选 / 反选」只作用于可见作品，统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
  * - Eagle 侧调用 /api/item/addFromURL（Eagle 4.0 桌面版）或 /api/v2/item/add，
@@ -6967,12 +6965,14 @@ return (${body})`
   }
   // ─── src/core/feedFilter.ts · 主页作品筛选（仅看视频/图文、已推送/未推送）───
   // 两组筛选可叠加：类型（全部/视频/图文）× 推送状态（全部/已推送/未推送）。
-  // state.mode 是呈现方式：'ghost' = 灰底占位提示（隐藏层，布局不动，默认）；
-  // 'compact' = 直接收起（display:none，剩下的卡片往前排，虚拟滚动下可能留白，实验性）。
+  // state.mode 是呈现方式：'compact' = 直接收起（display:none，剩下的卡片往前排）；
+  // 'ghost' = 灰底占位提示（隐藏层，布局不动）——保留为降级路径，面板里不再提供切换。
+  // state.closeRestore 决定关掉主页面板（或关掉「主页下载器」）时要不要把收起的作品放回来：
+  // true（默认）= 清掉所有筛选痕迹恢复显示；false = 保持收起，页面保持整洁。
   // 状态持久化到 localStorage，刷新页面后仍生效；重置入口在面板 chips 与 __dyPush.filter.reset()。
   var FEED_FILTER_KEY = 'dy-dl-feed-filter';
   var feedFilter = {
-    state: { type: 'all', status: 'all', mode: 'ghost' },
+    state: { type: 'all', status: 'all', mode: 'compact', closeRestore: true },
     /** 最近一次全量筛选的可见作品 id 集合（筛选未激活时为 null） */
     visibleIds: null,
     /** 最近一次全量筛选的隐藏卡片数（筛选未激活时为 0） */
@@ -6985,7 +6985,8 @@ return (${body})`
           const saved = JSON.parse(raw) || {};
           if (saved.type === 'video' || saved.type === 'note') this.state.type = saved.type;
           if (saved.status === 'pushed' || saved.status === 'unpushed') this.state.status = saved.status;
-          if (saved.mode === 'compact') this.state.mode = 'compact';
+          if (saved.mode === 'ghost') this.state.mode = 'ghost';
+          if (saved.closeRestore === false) this.state.closeRestore = false;
         }
       } catch (err) {
         console.warn('[dy-dl] 读取筛选状态失败', err);
@@ -7004,7 +7005,8 @@ return (${body})`
       if (
         next.type !== this.state.type ||
         next.status !== this.state.status ||
-        next.mode !== this.state.mode
+        next.mode !== this.state.mode ||
+        next.closeRestore !== this.state.closeRestore
       ) {
         this.state = next;
         this.save();
@@ -7314,9 +7316,11 @@ return (${body})`
     _on_config_change() {
       this._sync_shortcut_labels();
       this._sync_feed_cards();
-      // 功能关闭（或面板被关掉）时，把筛选留下的痕迹一并清掉：
-      // 否则被收起的列表项会一直是 display:none，那些卡片就再也回不来了
-      if (!Config.global.features.enable_profile_downloader) this.clearFeedFilterResidue();
+      // 功能关闭（或面板被关掉）时，按「关面板后」选项决定要不要把收起的作品放回来：
+      // 默认恢复显示（否则被收起的列表项会一直是 display:none，那些卡片就再也回不来了）
+      if (!Config.global.features.enable_profile_downloader && feedFilter.state.closeRestore !== false) {
+        this.clearFeedFilterResidue();
+      }
     }
     /** 同步播放器菜单中的快捷键提示 */
     _sync_shortcut_labels() {
@@ -7642,15 +7646,18 @@ return (${body})`
       const dom = card.querySelector('.' + this.feed_card_selector_cls);
       if (!Config.global.features.enable_profile_downloader) {
         dom?.remove();
-        // 关闭主页下载器时把这张卡片上的筛选痕迹一起清掉（否则收起的 li 会永久隐藏）
-        try {
-          card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
-          const item = this._filterItemOf(card);
-          if (item && item.classList) item.classList.remove('dy-dl-feed-filtered-item');
-          const tip = card.querySelector('.dy-dl-feed-filter-tip');
-          if (tip) tip.remove();
-        } catch (err) {
-          /* 忽略 */
+        // 关闭主页面板时把这张卡片上的筛选痕迹一起清掉（否则收起的 li 会永久隐藏）；
+        // 选了「保持收起」就保留收起状态，让页面保持整洁
+        if (feedFilter.state.closeRestore !== false) {
+          try {
+            card.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact');
+            const item = this._filterItemOf(card);
+            if (item && item.classList) item.classList.remove('dy-dl-feed-filtered-item');
+            const tip = card.querySelector('.dy-dl-feed-filter-tip');
+            if (tip) tip.remove();
+          } catch (err) {
+            /* 忽略 */
+          }
         }
         return;
       } else if (dom) {
@@ -7976,10 +7983,36 @@ return (${body})`
         console.warn('[dy-dl] 清理筛选痕迹失败', err);
       }
     }
-    /** 取卡片所在的列表项（抖音作者主页卡片是 ul > li(inline-block) > div > a；li 会被滚动复用），取不到返回 null */
+    /**
+     * 取卡片所在的列表项（收起模式要连它一起藏才补位）。抖音作者主页多数是
+     * ul > li(inline-block 定宽) > div > a，但也存在没有 li 的区块，所以不写死 li：
+     * 从卡片往上找「里面只装这一张卡、父节点里还有别的卡」的那一层，它就是列表项。
+     * 卡片本身直接挂在列表容器上时返回 null（藏卡片自己就够了）。
+     */
     _filterItemOf(card) {
       try {
-        return card && card.closest ? card.closest('li') : null;
+        if (!card || !card.parentElement) return null;
+        const cardRect = card.getBoundingClientRect ? card.getBoundingClientRect() : null;
+        const cardWidth = (cardRect && cardRect.width) || 0;
+        let node = card.parentElement;
+        for (let i = 0; i < 5 && node && node.parentElement; i++) {
+          const parent = node.parentElement;
+          const siblings = parent.querySelectorAll
+            ? parent.querySelectorAll(ProfileDataService.FEED_CARD_SELECTOR).length
+            : 0;
+          const inside = node.querySelectorAll
+            ? node.querySelectorAll(ProfileDataService.FEED_CARD_SELECTOR).length
+            : 0;
+          if (siblings > 1 && inside <= 1) {
+            // 列表项宽度应与卡片接近，避免把整行/整块容器当成列表项
+            const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+            const w = (rect && rect.width) || 0;
+            if (!cardWidth || !w || w <= cardWidth * 1.25) return node;
+            return null;
+          }
+          node = parent;
+        }
+        return null;
       } catch (err) {
         return null;
       }
@@ -11464,24 +11497,27 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                   jsx('div', {
                     className: floatingPanelEagleStyles.eagleRow + ' ' + floatingPanelEagleStyles.eagleRowSecond,
                     children: [
-                      ['灰底提示', 'ghost'],
-                      ['收起（实验）', 'compact']
+                      ['恢复显示', '1'],
+                      ['保持收起', '0']
                     ].map(([label, value]) =>
                       jsx(
                         'button',
                         {
                           key: value,
                           title:
-                            value === 'ghost'
-                              ? '被筛掉的卡片留着灰块和提示，布局不动（最稳）'
-                              : '被筛掉的卡片直接不占位，剩下的往前排；若滚动出现空白/错位，切回灰底提示',
+                            value === '1'
+                              ? '关掉主页面板时，被收起的作品全部恢复显示（默认）'
+                              : '关掉主页面板后，被筛掉的作品继续保持收起，页面保持整洁',
                           className:
                             floatingPanelEagleStyles.miniBtn +
-                            (feedFilterState.mode === value ? ' ' + floatingPanelEagleStyles.miniBtnOn : ''),
-                          onClick: () => feedFilter.set({ mode: value }),
-                          children: (feedFilterState.mode === value ? '✓ ' : '') + label
+                            (feedFilterState.closeRestore === (value === '1')
+                              ? ' ' + floatingPanelEagleStyles.miniBtnOn
+                              : ''),
+                          onClick: () => feedFilter.set({ closeRestore: value === '1' }),
+                          children:
+                            (feedFilterState.closeRestore === (value === '1') ? '✓ ' : '') + label
                         },
-                        'mode-' + value
+                        'close-' + value
                       )
                     )
                   })

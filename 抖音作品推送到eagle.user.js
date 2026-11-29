@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.4
+// @version         2.5.5
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -38,8 +38,9 @@
  *    未选择标签时，素材不会写入任何标签。
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
  *    （两组可叠加，刷新页面后仍生效）。被筛掉的卡片连同它外层的每一层包裹一起收起，
- *    那一格彻底退出排版，剩下的作品自然往前补位、不留空格；面板上的「恢复显示 /
- *    保持收起」决定关掉面板时要不要把它们放回来。
+ *    同时把列表容器的排版接管成 flex + 间距，让剩下的作品自动按列往前补满、不留空档
+ *    （抖音原本按 li:nth-child(6n) 清每行最后一格的右外边距，藏掉卡片后序号错位就会排歪）。
+ *    面板上的「恢复显示 / 保持收起」决定关掉面板时要不要把它们放回来。
  *    筛选激活时「全选 / 反选」只作用于可见作品，统计行会显示「可见 M / 隐藏 K」。
  *
  * 实现要点：
@@ -7958,7 +7959,15 @@ return (${body})`
         // 只藏 a 的话那个 li 仍按列宽占位（实测 240px 宽、0 高），剩下的卡片就不会往前补；
         // 所以连带把卡片最近的 li 也设成 display:none（.dy-dl-feed-filtered-item）
         '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}' +
-        '.dy-dl-feed-filtered-item{display:none !important;}';
+        '.dy-dl-feed-filtered-item{display:none !important;}' +
+        // 抖音的卡片列表是「行内流 + li:nth-child(6n){margin-right:0}」——按序号给每行最后一格
+        // 清右外边距。卡片被 display:none 之后 nth-child 序号不变，清零点错位、换行宽度算错，
+        // 行尾就留下一格空缺。改为 flex + gap 由我们自己排版：gap 只算项与项之间，
+        // 隐藏任意几张后剩下的会自动按列填满，不会再有空缺。
+        '.dy-dl-feed-flow{display:flex !important;flex-wrap:wrap !important;' +
+        'column-gap:var(--dy-dl-feed-gap-x,16px) !important;row-gap:var(--dy-dl-feed-gap-y,16px) !important;' +
+        'align-content:flex-start !important;}' +
+        '.dy-dl-feed-flow > *{margin-right:0 !important;margin-bottom:0 !important;flex:0 0 auto !important;}';
       document.head.appendChild(style);
     }
     /** 筛选提示文案（两组叠加时拼一起，如「筛选：仅看视频 · 未推送」） */
@@ -7981,6 +7990,13 @@ return (${body})`
           .querySelectorAll('.dy-dl-feed-filtered')
           .forEach((el) => el.classList.remove('dy-dl-feed-filtered', 'dy-dl-feed-compact'));
         document.querySelectorAll('.dy-dl-feed-filter-tip').forEach((el) => el.remove());
+        document.querySelectorAll('.dy-dl-feed-flow').forEach((el) => {
+          el.classList.remove('dy-dl-feed-flow');
+          if (el.style) {
+            el.style.removeProperty('--dy-dl-feed-gap-x');
+            el.style.removeProperty('--dy-dl-feed-gap-y');
+          }
+        });
       } catch (err) {
         console.warn('[dy-dl] 清理筛选痕迹失败', err);
       }
@@ -8018,6 +8034,57 @@ return (${body})`
     _filterItemOf(card) {
       const chain = this._filterItemChain(card);
       return chain.length ? chain[chain.length - 1] : null;
+    }
+    /**
+     * 取卡片所在的列表容器（里面装着多张卡的最近一层，通常是 ul）。
+     * 收起模式下要接管这一层的排版，否则抖音按 nth-child 清零列尾边距会把行排歪。
+     */
+    _filterFlowContainer(card) {
+      try {
+        if (!card) return null;
+        let node = card.parentElement;
+        for (let i = 0; i < 6 && node; i++) {
+          if (node === document.body || node === document.documentElement) return null;
+          const inside = node.querySelectorAll
+            ? node.querySelectorAll(ProfileDataService.FEED_CARD_SELECTOR).length
+            : 0;
+          if (inside > 1) return node;
+          node = node.parentElement;
+        }
+      } catch (err) {
+        /* 结构异常就当没有容器 */
+      }
+      return null;
+    }
+    /**
+     * 让列表容器在收起模式下改用 flex 排版（筛选关闭 / 灰底模式则还原）。
+     * 列间距取自原来的外边距，避免把抖音的视觉间距改掉。
+     */
+    _syncFlowContainer(container) {
+      try {
+        if (!container || !container.classList) return;
+        const compact = feedFilter.isActive() && feedFilter.state.mode === 'compact';
+        if (!compact) {
+          container.classList.remove('dy-dl-feed-flow');
+          if (container.style) {
+            container.style.removeProperty('--dy-dl-feed-gap-x');
+            container.style.removeProperty('--dy-dl-feed-gap-y');
+          }
+          return;
+        }
+        if (container.classList.contains('dy-dl-feed-flow')) return;
+        const first = container.children && container.children[0];
+        const cs = first && first.nodeType === 1 ? getComputedStyle(first) : null;
+        const gapX = (cs && cs.marginRight) || '16px';
+        const gapY = (cs && cs.marginBottom) || '16px';
+        if (container.style) {
+          container.style.setProperty('--dy-dl-feed-gap-x', gapX === '0px' ? '16px' : gapX);
+          container.style.setProperty('--dy-dl-feed-gap-y', gapY === '0px' ? '16px' : gapY);
+        }
+        container.classList.add('dy-dl-feed-flow');
+      } catch (err) {
+        /* 排版接管失败就退回原来的行内流，最多留点空缺 */
+      }
     }
     /**
      * 把当前筛选应用到一张卡片：命中返回 true 并恢复显示；未命中按呈现模式处理 ——
@@ -8084,6 +8151,7 @@ return (${body})`
     /** 全量重算筛选：重建可见集合与隐藏计数，并通知面板刷新（chip 点击 / 节流回调都走这里） */
     applyFeedFilter() {
       const visibleIds = new Set();
+      const containers = new Set();
       let hiddenCount = 0;
       try {
         document.querySelectorAll('.' + this.feed_card_selector_cls).forEach((maskEl) => {
@@ -8096,6 +8164,13 @@ return (${body})`
           } else {
             hiddenCount += 1;
           }
+          const container = this._filterFlowContainer(card);
+          if (container) containers.add(container);
+        });
+        containers.forEach((container) => this._syncFlowContainer(container));
+        // 这次没遍历到的旧容器（卡片被抖音重渲染掉之类）也一并还原，避免布局一直被接管
+        document.querySelectorAll('.dy-dl-feed-flow').forEach((container) => {
+          if (!containers.has(container)) this._syncFlowContainer(container);
         });
       } catch (err) {
         console.warn('[dy-dl] 应用筛选失败', err);

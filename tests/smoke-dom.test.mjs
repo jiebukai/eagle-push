@@ -934,11 +934,10 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
   const flatten = (text) => text.replace(/\s+/g, ' ').replace(/'/g, '"').trim();
   const haystack = flatten(code);
   const REQUIRED = [
-    ['_download_media_logic 的解构行（曾因误删导致推送与下载全废）',
-      'const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, addHistory = true, downloaderOverride = "" } = options;'],
+    ['_download_media_logic 的解构行（曾因误删导致推送全废）',
+      'const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, downloaderOverride = "" } = options;'],
     ['推送入口 eagle_push', 'async eagle_push(url, filename_input, options = {}) {'],
-    ['下载器分发 download_one_url', 'async download_one_url(url, filename_input, options = {}) {'],
-    ['Eagle 分发分支', 'case "eagle":'],
+    ['推送分发路径（统一进入 eagle_push）', 'return this.eagle_push(url, filename_input, options);'],
     ['卡片注入幂等类名', 'this.feed_card_selector_cls = "dy-dl-feed-selector"'],
     ['推送记录写入点', 'PushHistory.record(media, options.mediaType'],
     ['记录配置读取函数', 'function readPushCfg()'],

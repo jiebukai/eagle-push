@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         2.5.5
-// @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；保留上游的下载能力
+// @version         3.0.2
+// @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
 // @icon            https://lf1-cdn-tos.bytegoofy.com/goofy/ies/douyin_web/public/favicon.ico
@@ -24,6 +24,9 @@
 /*
  * 本版基于上游 v1.5.15（zhzLuke96/douyin-dl-user-js）增加 Eagle 推送能力：
  *
+ * 自 v3.0.0 起移除全部本地下载能力，脚本只保留「推送到 Eagle」这一条出口
+ * （不再有浏览器另存、IDM / aria2 / BC / ABDM 外部下载器、图片转码压缩、封面 / 弹幕 / 视频帧下载）。
+ *
  * 1. 作品详情页：播放器「插件」菜单里多了「存到 Eagle」，一键把当前作品
  *    （视频或整套图集）推送到 Eagle 素材库。
  * 2. 作者主页：右下角浮动面板新增「存 Eagle」按钮，勾选多个作品后批量推送。
@@ -33,7 +36,7 @@
  *    addFromURL 只是把下载排进队列，素材的添加日期是它自己下载完成的时间，
  *    不等就会因为 Eagle 的并发下载导致库里顺序错乱（设置里可关掉这个等待）。
  *    批量任务的日志里会打印「推送队列 i/N」，可用来核对实际执行顺序。
- * 3. 设置 → 下载器配置 → 类型选「Eagle」：填写 Eagle 服务地址
+ * 3. 设置 → Eagle 配置：填写 Eagle 服务地址
  *    （默认 http://127.0.0.1:41595）、选择目标文件夹与标签。
  *    未选择标签时，素材不会写入任何标签。
  * 4. 作者主页：浮动面板新增「主页筛选」——可以只看视频 / 图文、已推送 / 未推送
@@ -62,14 +65,14 @@
  *   1. 第三方依赖        preact 10.28.2（preact / hooks / jsx-runtime），原样内联
  *   2. src/core          Emitter 事件总线、Config 配置
  *   3. src/utils         format / string / storage / css-in-js / theme / dom / performance
- *   4. src/core/download 下载器启动器、下载记录、下载器、批量调度、状态存储
+ *   4. src/core/download Eagle 推送器、批量推送调度、作者状态存储
  *   5. src/core/eagle    Eagle 本地 API 客户端
  *   6. src/handlers      抖音页面适配、作品操作、推送记录
  *   7. src/ui            弹窗、浮动面板、快捷键、DOM 修补
  *   8. src/index.ts      启动
  *
  * 约定：
- *   - 配置走 localStorage，推送 / 下载记录走 IndexedDB，不用 GM_setValue；
+ *   - 配置走 localStorage，推送记录与作者状态走 IndexedDB，不用 GM_setValue；
  *   - 调试入口挂在 document.documentElement.__dyPush（见 src/index 之前的存储层）。
  */
 
@@ -969,13 +972,7 @@
       this.events = new Emitter();
       this.features = {
         /**
-         * 是否开启图片转码
-         *
-         * @deprecated 已经废弃使用 image_convert_codecs 代替
-         */
-        convert_webp_to_png: true,
-        /**
-         * 下载视频分辨率策略
+         * 视频清晰度策略（推送选源用）
          * 可以选默认，最高清晰度，最小清晰度，和一些其他预设分辨率
          */
         download_video_mode: 'default',
@@ -998,95 +995,17 @@
          */
         video_download_codecs: 'default',
         /**
-         * 图片转码编码偏好
-         *
-         * 仅浏览器下载流程生效；外部下载器不会执行图片转码。
-         *
-         * 1. 默认，无偏好 "default"
-         * 2. 转码为 png "png"
-         * 3. 转码为 jpg "jpg"
-         * 4. 转码为 webp "webp"
-         */
-        image_convert_codecs: 'default',
-        /**
-         * 图片尺寸压缩偏好
-         *
-         * 仅浏览器下载流程生效；外部下载器不会执行图片压缩。
-         *
-         * 1. 默认，无偏好 "default"
-         * 2. 最大边小于 2k "2k_max"
-         * 3. 最大边小于 1k "1k_max"
-         * 4. 最大边小于 960 "960_max"
-         * 5. 最大边小于 640 "640_max"
-         * 5. 最大边小于 512 "512_max"
-         */
-        image_resize_codecs: 'default',
-        /**
-         * 图片压缩率 必须开启转码或者尺寸压缩才有用
-         *
-         * 仅浏览器下载流程生效；外部下载器不会执行图片压缩。
-         *
-         * 默认 80
-         * 推荐 60 以上
-         */
-        image_quality: 80,
-        /**
-         * 使用什么下载器 默认为使用浏览器下载，可以配置其他下载
-         */
-        using_downloader: 'browser',
-        /**
          * 下载器配置
          *
          * 不同下载器有不同的配置
          */
         downloader_config: {
-          browser: {
-            // 没有配置
-          },
-          idm: {
-            id: '1'
-          },
-          aria2: {
-            // 不同类型的下载地址
-            dir: {
-              video: '`./douyin/${user_dir}/videos`',
-              image: '`./douyin/${user_dir}/images`',
-              other: '`./douyin/${user_dir}/others`'
-            },
-            domain: 'http://localhost',
-            port: '6800',
-            path: '/jsonrpc',
-            token: ''
-          },
-          bc: {
-            dir: {
-              video: '`./douyin/${user_dir}/videos`',
-              image: '`./douyin/${user_dir}/images`',
-              other: '`./douyin/${user_dir}/others`'
-            },
-            domain: 'http://localhost',
-            port: '8080',
-            path: '/panel/task_add_httpftp_result',
-            authName: '',
-            authPass: ''
-          },
-          abdm: {
-            // 不同类型的下载地址
-            dir: {
-              video: '`./douyin/${user_dir}/videos`',
-              image: '`./douyin/${user_dir}/images`',
-              other: '`./douyin/${user_dir}/others`'
-            },
-            domain: 'http://localhost',
-            port: '15151'
-          },
           /**
            * Eagle 推送配置（把作品直接推送到 Eagle 素材库）
            *
            * - folder_id：目标文件夹 id，空字符串表示库根目录
            * - tags：要附加的标签；留空数组表示不添加任何标签
            * - skip_existing：推送前先按「来源页面 URL + 文件名」查询 Eagle，已存在则跳过
-           * - send_referer：给抖音 CDN 请求带上 Referer / User-Agent，降低拉取失败率
            * - author_as_tag：把作者昵称追加为标签（推送时生效，不改动 tags 本身）
            * - author_as_folder：在 folder_id（或库根目录）下按作者昵称建/找子文件夹
            */
@@ -1096,7 +1015,6 @@
             folder_name: '',
             tags: [],
             skip_existing: true,
-            send_referer: true,
             author_as_tag: false,
             author_as_folder: false,
             push_history: true,
@@ -1105,18 +1023,6 @@
             show_player_button: false
           }
         },
-        /**
-         * 是否启用下载快捷键
-         *
-         * 默认开启
-         */
-        enable_download_shortcut: true,
-        /**
-         * 下载当前媒体的快捷键
-         *
-         * 支持 M、Ctrl+M、Alt+M、Shift+M、Ctrl+Shift+M 等组合
-         */
-        download_shortcut: 'm',
         /**
          * 是否启用「推送到 Eagle」快捷键
          *
@@ -1237,13 +1143,6 @@
       const data = JSON.parse(raw);
       const savedFeatures = data.features || {};
       const features = Config.deepMerge(Config.default_features(), savedFeatures);
-      if (
-        typeof savedFeatures.download_shortcut === 'string' &&
-        !savedFeatures.download_shortcut.trim() &&
-        typeof savedFeatures.enable_download_shortcut !== 'boolean'
-      ) {
-        features.enable_download_shortcut = false;
-      }
       return features;
     }
     load() {
@@ -1403,458 +1302,6 @@ return (${body})`
       return 'download';
     }
   }
-  var _DownloaderLauncher;
-  // ─── src/core/download/DownloaderLauncher.ts · 拉起外部下载器 ────────
-  class DownloaderLauncher {
-    constructor(config = {}) {
-      this._idmSeq = 1;
-      this.config = {
-        idmList: config.idmList || [
-          {
-            id: '1'
-          }
-        ],
-        aria2List: config.aria2List || [
-          {
-            domain: 'http://localhost',
-            port: '6800',
-            path: '/jsonrpc',
-            token: '',
-            dir: ''
-          }
-        ],
-        bitcometList: config.bitcometList || [
-          {
-            domain: 'http://localhost',
-            port: '8080',
-            path: '/panel/task_add_httpftp_result',
-            authName: '',
-            authPass: '',
-            dir: ''
-          }
-        ],
-        abdmList: config.abdmList || [
-          {
-            domain: 'http://localhost',
-            port: '15151',
-            dir: ''
-          }
-        ],
-        curlTerminal: config.curlTerminal || 'wc'
-      };
-    }
-    // ==================== Dir Template ====================
-    /**
-     * 简化入口：解析下载目录模板
-     */
-    _resolveDirTemplate(input, context, fallback = '') {
-      if (typeof input !== 'string' || !input.trim()) return fallback;
-      try {
-        const resolved = runInContext(context, input);
-        return typeof resolved === 'string' && resolved.trim() ? resolved : fallback;
-      } catch {
-        return fallback;
-      }
-    }
-    // ==================== invoke_download ====================
-    /**
-     * 简化入口：调用下载器下载
-     */
-    async invoke_download(url, dl_name = 'abdm', dir_config, options = {}) {
-      const input_filename = options.filename_input || urlFilenameFallback(url);
-      const media = options.media;
-      const filename = normalizeFilename(input_filename);
-      const isVideo = filename.endsWith('.mp4') || filename.endsWith('.webm') || filename.endsWith('.ts');
-      const isImage =
-        filename.endsWith('.jpg') ||
-        filename.endsWith('.jpeg') ||
-        filename.endsWith('.png') ||
-        filename.endsWith('.webp');
-      const authorInfo = media?.authorInfo || {};
-      const userId = authorInfo.uid || media?.authorUserId || authorInfo.secUid || 'unknown';
-      const nickname = authorInfo.nickname || 'unknown';
-      const safeUserDir = normalizePathSegment(`${userId}_${nickname}`);
-      const filename_base = normalizeBasename(filename.replace(/\.[^/.]+$/, ''));
-      const mediaType = options.mediaType || (isVideo ? 'video' : isImage ? 'image' : 'other');
-      const defaultDir =
-        mediaType === 'video'
-          ? `./douyin/${safeUserDir}/videos`
-          : mediaType === 'image'
-            ? `./douyin/${safeUserDir}/images`
-            : `./douyin/${safeUserDir}/others`;
-      const dirContext = {
-        media,
-        filename,
-        filename_base,
-        user_dir: safeUserDir,
-        author_info: authorInfo,
-        uid: userId,
-        nickname,
-        aweme_id: media?.awemeId || '',
-        desc: media?.desc || ''
-      };
-      const resolvedDir = this._resolveDirTemplate(dir_config?.[mediaType], dirContext, defaultDir);
-      switch (dl_name) {
-        case 'idm':
-          return this.launchIDM(url, filename, 0, {}, null);
-        case 'aria2':
-          return this.launchAria2(
-            url,
-            filename,
-            {},
-            {
-              dir: resolvedDir
-            }
-          );
-        case 'bc':
-          return this.launchBitComet(
-            url,
-            filename,
-            {},
-            {
-              dir: resolvedDir
-            }
-          );
-        case 'abdm':
-          return this.launchABDM(
-            url,
-            filename,
-            {},
-            {
-              dir: resolvedDir
-            }
-          );
-        default:
-          throw new Error(`Unknown download name: ${dl_name}`);
-      }
-    }
-    // ==================== Config helpers ====================
-    /**
-     * 获取默认配置项
-     */
-    getDefaultConfig(type) {
-      const listMap = {
-        idm: this.config.idmList,
-        aria2: this.config.aria2List,
-        bitcomet: this.config.bitcometList,
-        abdm: this.config.abdmList
-      };
-      const list = listMap[type];
-      if (!list) throw new Error(`Unknown type: ${type}`);
-      return list.find((item) => item.default) || list[0];
-    }
-    // ==================== Static utilities ====================
-    /**
-     * 标准化请求头：转换为对象，添加常用默认头
-     */
-    static normalizeHeaders(headers = {}, addDefault = false) {
-      if (typeof headers === 'string') {
-        const raw = {};
-        headers.split(/[\r\n]+/).forEach((line) => {
-          if (!line.trim() || !line.includes(':')) return;
-          const [key, ...parts] = line.split(':');
-          raw[key.trim().toLowerCase()] = parts.join(':').trim();
-        });
-        headers = raw;
-      }
-      const newHeaders = {};
-      for (const key in headers) {
-        let value = headers[key];
-        if (typeof value === 'object') value = JSON.stringify(value);
-        else value = String(value);
-        const normalizedKey = key
-          .toLowerCase()
-          .split('-')
-          .map((w3) => w3.charAt(0).toUpperCase() + w3.slice(1))
-          .join('-');
-        newHeaders[normalizedKey] = value;
-      }
-      if (addDefault) return newHeaders;
-      return {
-        Dnt: '',
-        'Cache-Control': 'no-cache',
-        Pragma: 'no-cache',
-        Expires: '0',
-        Cookie: document.cookie,
-        'User-Agent': navigator.userAgent,
-        Origin: location.origin,
-        Referer: `${location.origin}/`,
-        ...newHeaders
-      };
-    }
-    /**
-     * 可跨域 xmlhttpRequest 请求
-     * 封装 GreaseMonkey-Compatible xmlhttpRequest 实现的跨域请求，支持回调和 await 两种用法
-     */
-    static xmlHttpRequest(option) {
-      const xhr =
-        typeof GM_xmlhttpRequest === 'function'
-          ? GM_xmlhttpRequest
-          : typeof GM?.xmlHttpRequest === 'function'
-            ? GM.xmlHttpRequest
-            : null;
-      if (!xhr || typeof xhr !== 'function') throw new Error('GreaseMonkey 兼容 XMLHttpRequest 不可用。');
-      return xhr({
-        withCredentials: true,
-        ...option
-      });
-    }
-    /**
-     * 发送HTTP请求，使用 gm-xmlhttpRequest 发起跨域请求
-     */
-    static request_cors(url, options = {}) {
-      return new Promise((resolve, reject) => {
-        const {method = 'GET', headers = {}, body, timeout = 3e4, responseType} = options;
-        DownloaderLauncher.xmlHttpRequest({
-          method,
-          url,
-          headers,
-          data: body,
-          timeout,
-          responseType,
-          onload: (res) => {
-            let data = res.response;
-            if (!responseType) {
-              const ct = res.responseHeaders || '';
-              if (ct.includes('application/json')) {
-                try {
-                  data = JSON.parse(res.responseText);
-                } catch {
-                  data = res.responseText;
-                }
-              } else data = res.responseText;
-            }
-            resolve({
-              status: res.status,
-              data,
-              headers: res.responseHeaders
-            });
-          },
-          onerror: (err) => reject(err),
-          ontimeout: () => reject(new Error('Request timeout'))
-        });
-      });
-    }
-    /**
-     * 发送HTTP请求，默认用这个请求，不需要权限
-     */
-    static async request(url, options = {}) {
-      const response = await fetch(url, options);
-      let data;
-      const ct = response.headers.get('content-type');
-      if (ct && ct.includes('application/json')) data = await response.json();
-      else data = await response.text();
-      return {
-        status: response.status,
-        data
-      };
-    }
-    /**
-     * 格式化文件大小（用于调试）
-     */
-    static formatSize(bytes) {
-      if (bytes === 0) return '0 B';
-      const k3 = 1024;
-      const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-      const i3 = Math.floor(Math.log(bytes) / Math.log(k3));
-      return parseFloat((bytes / Math.pow(k3, i3)).toFixed(2)) + ' ' + sizes[i3];
-    }
-    static commandSafeFilename(filename) {
-      return normalizeFilename(filename).replace(/[!&|`"'$%]/g, '_');
-    }
-    /**
-     * 生成cURL命令
-     */
-    static toCurlCommand(link, filename, headers = {}, terminal = 'wc') {
-      const curlCmd = terminal !== 'wp' ? 'curl' : 'curl.exe';
-      const headerArgs = Object.entries(headers)
-        .map(([k3, v3]) => `-H "${k3}: ${v3}"`)
-        .join(' ');
-      const safeFilename = DownloaderLauncher.commandSafeFilename(filename);
-      return `${curlCmd} -L -C - "${link}" -o "${safeFilename}" ${headerArgs}`.trim();
-    }
-    /**
-     * 生成BC链接（比特彗星专用）
-     */
-    static toBitCometLink(link, filename, headers = {}) {
-      const safeFilename = DownloaderLauncher.commandSafeFilename(filename);
-      const query = new URLSearchParams();
-      query.append('url', link);
-      for (const [k3, v3] of Object.entries(headers)) query.append(k3, v3);
-      const bcData = `AA/${encodeURIComponent(safeFilename)}/?${query.toString()}ZZ`;
-      const base64Data = btoa(unescape(encodeURIComponent(bcData)));
-      return `bc://http/${base64Data}`;
-    }
-    // ==================== Launchers ====================
-    /**
-     * 发送到 IDM
-     */
-    async launchIDM(link, filename, filesize, headers = {}, idmConfig = null) {
-      filename = normalizeFilename(filename);
-      const config = {
-        ...this.getDefaultConfig('idm'),
-        ...idmConfig
-      };
-      const clientId = config.id || '1';
-      if (!clientId) throw new Error('IDM client id missing');
-      const seq = ++this._idmSeq;
-      const time = Date.now();
-      const url = `http://127.0.0.1:1001/client/${clientId}?seq=${seq}`;
-      const ext = filename.split('.').pop()?.toUpperCase() || '';
-      const normHeaders = DownloaderLauncher.normalizeHeaders(headers);
-      const headersText =
-        Object.entries(normHeaders)
-          .map(([k3, v3]) => `${k3}: ${v3}`)
-          .join('\n') + '\n';
-      const fmt2 = (key, val) => {
-        const s5 = String(val ?? '');
-        return `${key}=${new Blob([s5]).size}:${s5}`;
-      };
-      const fields = [
-        fmt2(4, ext),
-        fmt2(6, link),
-        fmt2(7, location.origin),
-        fmt2(11, headersText),
-        fmt2(100, filename),
-        fmt2(122, 4)
-      ];
-      const data = `MSG#${seq}#13#1#10241:${seq + 1e3}:0:${time}:0:1:2:${filesize}:0,${fields.join(',')};`;
-      try {
-        const res = await DownloaderLauncher.request(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'text/plain'
-          },
-          body: data
-        });
-        return res.data === `${seq}:3;`;
-      } catch (err) {
-        console.error('IDM launch failed', err);
-        return false;
-      }
-    }
-    /**
-     * 发送到 Aria2
-     */
-    async launchAria2(link, filename, headers = {}, aria2Config = null) {
-      filename = normalizeFilename(filename);
-      const config = {
-        ...this.getDefaultConfig('aria2'),
-        ...aria2Config
-      };
-      const url = `${config.domain}:${config.port}${config.path}`;
-      const headerList = Object.entries(DownloaderLauncher.normalizeHeaders(headers)).map(([k3, v3]) => `${k3}: ${v3}`);
-      const params = [
-        `token:${config.token}`,
-        [link],
-        {
-          dir: config.dir || void 0,
-          out: filename,
-          header: headerList
-        }
-      ];
-      const rpcData = {
-        id: Date.now(),
-        jsonrpc: '2.0',
-        method: 'aria2.addUri',
-        params
-      };
-      try {
-        const res = await DownloaderLauncher.request_cors(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(rpcData)
-        });
-        return !!res.data?.result;
-      } catch (err) {
-        console.error('Aria2 launch failed', err);
-        return false;
-      }
-    }
-    /**
-     * 发送到比特彗星 (BitComet)
-     */
-    async launchBitComet(link, filename, headers = {}, bitcometConfig = null) {
-      filename = normalizeFilename(filename);
-      const config = {
-        ...this.getDefaultConfig('bitcomet'),
-        ...bitcometConfig
-      };
-      const url = `${config.domain}:${config.port}${config.path}`;
-      const formData = new URLSearchParams();
-      formData.append('url', link);
-      if (config.dir) formData.append('save_path', config.dir);
-      formData.append('file_name', filename);
-      formData.append('connection', '200');
-      const normHeaders = DownloaderLauncher.normalizeHeaders(headers);
-      for (const [k3, v3] of Object.entries(normHeaders)) formData.append(k3, v3);
-      const auth = btoa(`${config.authName}:${config.authPass}`);
-      try {
-        const res = await DownloaderLauncher.request(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/x-www-form-urlencoded'
-          },
-          body: formData
-        });
-        return !res.data.includes('Add task failed!');
-      } catch (err) {
-        console.warn('BitComet launch may have succeeded despite error', err);
-        return true;
-      }
-    }
-    /**
-     * 发送到 AB Download Manager
-     */
-    async launchABDM(link, filename, headers = {}, abdmConfig = null) {
-      filename = normalizeFilename(filename);
-      const config = {
-        ...this.getDefaultConfig('abdm'),
-        ...abdmConfig
-      };
-      const url = `${config.domain}:${config.port}/start-headless-download`;
-      const normHeaders = DownloaderLauncher.normalizeHeaders(headers);
-      const payload = {
-        downloadSource: {
-          link,
-          headers: normHeaders,
-          downloadPage: normHeaders['Referer'] || location.href
-        },
-        name: filename
-      };
-      if (config.dir) payload.folder = config.dir;
-      try {
-        const res = await DownloaderLauncher.request_cors(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'text/plain;charset=UTF-8'
-          },
-          body: JSON.stringify(payload)
-        });
-        return res.data === 'OK';
-      } catch (err) {
-        console.error('ABDM launch failed', err);
-        return false;
-      }
-    }
-    // ==================== 以下是同步命令生成方法（不实际唤醒）====================
-    getCurlCommand(link, filename, headers = {}) {
-      return DownloaderLauncher.toCurlCommand(link, filename, headers, this.config.curlTerminal);
-    }
-    getBitCometLink(link, filename, headers = {}) {
-      return DownloaderLauncher.toBitCometLink(link, filename, headers);
-    }
-    getAria2Command(link, filename, headers = {}) {
-      const headerArgs = Object.entries(headers)
-        .map(([k3, v3]) => `--header "${k3}: ${v3}"`)
-        .join(' ');
-      const safeFilename = DownloaderLauncher.commandSafeFilename(filename);
-      return `aria2c "${link}" --out "${safeFilename}" ${headerArgs}`.trim();
-    }
-  }
   // ─── src/utils/storage.ts · localStorage 安全读写 ────────────────────
   function trySetLocalStorage(key, value) {
     try {
@@ -1863,90 +1310,6 @@ return (${body})`
     } catch {
       return false;
     }
-  }
-  var _DownloadHistory;
-  // ─── src/core/download/DownloadHistory.ts · 下载记录 ─────────────────
-  class DownloadHistory {
-    // 最多保存50条记录
-    static get() {
-      try {
-        const data = localStorage.getItem(this.STORAGE_KEY);
-        return data ? JSON.parse(data) : [];
-      } catch {
-        return [];
-      }
-    }
-    static add(media, downloadTime = Date.now()) {
-      const history = this.get();
-      const record = {
-        id: media.awemeId || `hist_${Date.now()}_${Math.random()}`,
-        desc: media.desc || '(无描述)',
-        shareUrl: media.shareInfo?.shareUrl || '',
-        downloadTime,
-        media: {
-          // 只保存必要字段，避免存储过大
-          awemeId: media.awemeId,
-          desc: media.desc,
-          shareUrl: media.shareInfo?.shareUrl,
-          authorNickname: media.authorInfo?.nickname
-          // 可额外保存封面等，但注意localStorage容量限制
-        }
-      };
-      history.unshift(record);
-      if (history.length > this.MAX_ITEMS) history.pop();
-      trySetLocalStorage(this.STORAGE_KEY, JSON.stringify(history));
-      return record;
-    }
-    static clear() {
-      localStorage.removeItem(this.STORAGE_KEY);
-    }
-  }
-  DownloadHistory.STORAGE_KEY = '__douyin-dl-history__';
-  DownloadHistory.MAX_ITEMS = 50;
-  // ─── src/handlers/douyin/getBestCoverUrl.ts · 取最佳封面 ─────────────
-  function isRootCoverContainer(obj) {
-    if (!obj || typeof obj !== 'object') return false;
-    const candidate = obj;
-    return !!(
-      typeof candidate.cover === 'string' ||
-      Array.isArray(candidate.coverUrlList) ||
-      Array.isArray(candidate.originCoverUrlList) ||
-      typeof candidate.dynamicCover === 'string' ||
-      typeof candidate.rawCover === 'string'
-    );
-  }
-  function extractFromContainer(container) {
-    if (!container) return null;
-    if (container.dynamicCover && container.dynamicCover.includes('_large')) {
-      return container.dynamicCover;
-    }
-    if (container.rawCover) {
-      return container.rawCover;
-    }
-    const candidates = [...(container.originCoverUrlList || []), ...(container.coverUrlList || [])];
-    const cleanCandidates = candidates.filter(
-      (url) =>
-        typeof url === 'string' &&
-        !url.includes('cropcenter') &&
-        !url.includes('sh=') &&
-        !url.includes('360p') &&
-        !url.includes('720p')
-    );
-    if (cleanCandidates.length > 0) {
-      return cleanCandidates[0];
-    }
-    return container.originCover || container.cover || null;
-  }
-  function getBestCoverUrl(media) {
-    if (media.video) {
-      const fromVideo = extractFromContainer(media.video);
-      if (fromVideo) return fromVideo;
-    }
-    if (isRootCoverContainer(media)) {
-      const fromRoot = extractFromContainer(media);
-      if (fromRoot) return fromRoot;
-    }
-    return null;
   }
   /* ══════════════════════ 第三方依赖：preact/jsx-runtime ══════════════
    * jsx() 是 jsx-runtime 的运行时（等价于 h），原样内联，勿手改。
@@ -2060,1010 +1423,6 @@ return (${body})`
       sm: '13px'
     },
     backdropBlur: 'blur(10px)'
-  };
-  // ─── src/ui/modals/MediaDetailModal.tsx · 媒体详情弹窗 ──────────────
-  var css,
-    styles,
-    navBtnClass,
-    formatters,
-    msToAssTime,
-    KeyValue,
-    Copyable,
-    Table,
-    launchers,
-    LaunchButtons,
-    VideoSection,
-    ImageSection,
-    MusicSection,
-    MediaTab,
-    AuthorTab,
-    PostTab,
-    JsonTab,
-    DanmakuTab,
-    tabs,
-    MediaDetailModalApp;
-  css = createCSS();
-  styles = {
-    container: css({
-      display: 'flex',
-      flexDirection: 'column',
-      height: '80vh',
-      overflow: 'hidden',
-      background: theme.colors.bgOverlay,
-      backdropFilter: theme.backdropBlur,
-      borderRadius: theme.borderRadius.lg,
-      color: theme.colors.textPrimary
-    }),
-    nav: css({
-      display: 'flex',
-      borderBottom: '1px solid ' + theme.colors.borderLight,
-      background: theme.colors.bgNav,
-      flexShrink: 0
-    }),
-    navBtnBase: css({
-      padding: theme.spacing.md + ' ' + theme.spacing.xl,
-      border: 'none',
-      background: 'transparent',
-      cursor: 'pointer',
-      borderBottom: '2px solid transparent',
-      fontWeight: 'normal',
-      color: theme.colors.textSecondary,
-      transition: '0.2s'
-    }),
-    navBtnActive: css({
-      background: 'rgba(255,255,255,0.08)',
-      borderBottomColor: theme.colors.primary,
-      fontWeight: 'bold',
-      color: theme.colors.primary
-    }),
-    content: css({
-      flexGrow: 1,
-      overflowY: 'auto',
-      padding: theme.spacing.xl
-    }),
-    fieldset: css({
-      border: '1px solid ' + theme.colors.borderMedium,
-      borderRadius: theme.borderRadius.md,
-      marginBottom: theme.spacing.xl,
-      padding: theme.spacing.lg,
-      background: theme.colors.bgFieldset
-    }),
-    legend: css({
-      fontWeight: 'bold',
-      padding: '0 ' + theme.spacing.sm,
-      color: 'rgba(255,255,255,0.9)',
-      background: 'rgba(18,18,20,0.8)',
-      borderRadius: theme.borderRadius.full,
-      fontSize: theme.fontSize.sm
-    }),
-    row: css({
-      display: 'flex',
-      padding: theme.spacing.sm + ' 0',
-      fontSize: theme.fontSize.sm,
-      borderBottom: '1px solid rgba(255,255,255,0.08)',
-      alignItems: 'center'
-    }),
-    label: css({
-      width: '100px',
-      flexShrink: 0,
-      color: theme.colors.textMuted,
-      fontWeight: 600
-    }),
-    value: css({
-      flexGrow: 1,
-      color: theme.colors.textSecondary,
-      wordBreak: 'break-all'
-    }),
-    btn: css({
-      padding: theme.spacing.xs + ' ' + theme.spacing.md,
-      fontSize: theme.fontSize.xs,
-      cursor: 'pointer',
-      border: '1px solid rgba(255,255,255,0.3)',
-      background: 'rgba(255,255,255,0.08)',
-      color: theme.colors.textPrimary,
-      borderRadius: theme.borderRadius.full,
-      marginLeft: theme.spacing.sm,
-      transition: '0.2s'
-    }),
-    img: css({
-      maxWidth: '100px',
-      maxHeight: '80px',
-      objectFit: 'cover',
-      borderRadius: theme.borderRadius.sm,
-      border: '1px solid ' + theme.colors.borderInput
-    }),
-    table: css({
-      width: '100%',
-      fontSize: theme.fontSize.xs,
-      borderCollapse: 'collapse',
-      background: 'rgba(0,0,0,0.2)',
-      borderRadius: theme.borderRadius.sm,
-      overflow: 'hidden'
-    }),
-    th: css({
-      border: '1px solid ' + theme.colors.borderLight,
-      padding: theme.spacing.sm,
-      background: 'rgba(0,0,0,0.4)',
-      textAlign: 'left',
-      color: 'rgba(255,255,255,0.9)'
-    }),
-    td: css({
-      border: '1px solid ' + theme.colors.borderLight,
-      padding: theme.spacing.sm,
-      color: theme.colors.textSecondary
-    }),
-    flexRow: css({
-      display: 'flex',
-      gap: '15px',
-      alignItems: 'center'
-    }),
-    flexWrap: css({
-      display: 'flex',
-      gap: '6px',
-      flexWrap: 'wrap'
-    }),
-    imgCover: css({
-      width: '120px',
-      borderRadius: '4px'
-    }),
-    authorHeader: css({
-      display: 'flex',
-      gap: '15px',
-      marginBottom: '20px',
-      alignItems: 'center'
-    }),
-    jsonPre: css({
-      background: 'rgba(0,0,0,0.3)',
-      padding: '10px',
-      overflow: 'auto',
-      maxHeight: '100%',
-      fontSize: '12px',
-      wordBreak: 'break-all',
-      whiteSpace: 'pre-wrap',
-      border: '1px solid ' + theme.colors.borderInput,
-      borderRadius: theme.borderRadius.sm,
-      cursor: 'text',
-      color: '#ddd'
-    }),
-    danmakuContainer: css({
-      display: 'flex',
-      flexDirection: 'column',
-      gap: theme.spacing.md
-    }),
-    danmakuHeader: css({
-      display: 'flex',
-      justifyContent: 'space-between',
-      alignItems: 'center'
-    }),
-    danmakuTitle: css({
-      margin: 0
-    }),
-    danmakuButtonGroup: css({
-      display: 'flex',
-      gap: theme.spacing.sm
-    }),
-    danmakuEmpty: css({
-      textAlign: 'center',
-      padding: theme.spacing.xl,
-      color: theme.colors.textDim
-    }),
-    danmakuTableWrapper: css({
-      maxHeight: '500px',
-      overflowY: 'auto',
-      border: '1px solid #ddd',
-      borderRadius: '4px'
-    })
-  };
-  navBtnClass = (active) => (active ? styles.navBtnBase + ' ' + styles.navBtnActive : styles.navBtnBase);
-  formatters = {
-    ts: (ts) => (ts ? new Date(ts * 1e3).toLocaleString() : 'N/A'),
-    num: (n2) => (n2 ? (n2 > 1e4 ? (n2 / 1e4).toFixed(1) + ' 万' : n2) : 0),
-    size: (s5) => (s5 ? (s5 / 1024 / 1024).toFixed(2) + ' MB' : '-')
-  };
-  msToAssTime = (ms) => {
-    const h3 = Math.floor(ms / 36e5);
-    const m3 = Math.floor((ms % 36e5) / 6e4);
-    const s5 = Math.floor((ms % 6e4) / 1e3);
-    const cs = Math.floor((ms % 1e3) / 10);
-    return (
-      h3.toString().padStart(2, '0') +
-      ':' +
-      m3.toString().padStart(2, '0') +
-      ':' +
-      s5.toString().padStart(2, '0') +
-      '.' +
-      cs.toString().padStart(2, '0')
-    );
-  };
-  KeyValue = ({label, children}) =>
-    jsx('div', {
-      className: styles.row,
-      children: [
-        jsx('strong', {
-          className: styles.label,
-          children: label
-        }),
-        jsx('span', {
-          className: styles.value,
-          children: children ?? '-'
-        })
-      ]
-    });
-  Copyable = ({label, value}) => {
-    const [c4, sc] = useState(false);
-    const h3 = () => {
-      navigator.clipboard.writeText(value || '').then(() => {
-        sc(true);
-        setTimeout(() => sc(false), 2e3);
-      });
-    };
-    if (!value)
-      return jsx(KeyValue, {
-        label
-      });
-    return jsx('div', {
-      className: styles.row,
-      children: [
-        jsx('strong', {
-          className: styles.label,
-          children: label
-        }),
-        jsx('span', {
-          className: styles.value,
-          children: value
-        }),
-        jsx('button', {
-          className: styles.btn,
-          onClick: h3,
-          children: c4 ? '已复制' : '复制'
-        })
-      ]
-    });
-  };
-  Table = ({headers, rows}) =>
-    jsx('table', {
-      className: styles.table,
-      children: [
-        jsx('thead', {
-          children: jsx('tr', {
-            children: headers.map((h3, i3) =>
-              jsx(
-                'th',
-                {
-                  className: styles.th,
-                  children: h3
-                },
-                i3
-              )
-            )
-          })
-        }),
-        jsx('tbody', {
-          children: rows.map((row, i3) =>
-            jsx(
-              'tr',
-              {
-                children: row.map((cell, j3) =>
-                  jsx(
-                    'td',
-                    {
-                      className: styles.td,
-                      children: cell
-                    },
-                    j3
-                  )
-                )
-              },
-              i3
-            )
-          )
-        })
-      ]
-    });
-  launchers = [
-    {
-      key: 'browser',
-      label: '打开',
-      buildUrl: (u4) => u4
-    },
-    {
-      key: 'copy',
-      label: '复制',
-      buildUrl: () => null,
-      action: (u4) => {
-        navigator.clipboard.writeText(u4);
-        alert('复制成功');
-      }
-    },
-    {
-      key: 'potplayer',
-      label: 'PotPlayer',
-      buildUrl: (u4) => 'potplayer://' + u4
-    },
-    {
-      key: 'abdm',
-      label: 'abdm',
-      buildUrl: () => null,
-      action: async (u4) => {
-        const l3 = new DownloaderLauncher();
-        await l3.invoke_download(u4, 'abdm');
-      }
-    },
-    {
-      key: 'aria2',
-      label: 'aria2',
-      buildUrl: () => null,
-      action: async (u4) => {
-        const l3 = new DownloaderLauncher();
-        await l3.invoke_download(u4, 'aria2');
-      }
-    }
-  ];
-  LaunchButtons = ({url}) =>
-    jsx('div', {
-      className: styles.flexWrap,
-      children: launchers.map((l3) => {
-        const h3 = l3.buildUrl?.(url);
-        if (l3.action)
-          return jsx(
-            'button',
-            {
-              className: styles.btn,
-              onClick: () => l3.action(url),
-              children: l3.label
-            },
-            l3.key
-          );
-        if (h3)
-          return jsx(
-            'a',
-            {
-              href: h3,
-              target: '_blank',
-              children: jsx('button', {
-                className: styles.btn,
-                children: l3.label
-              })
-            },
-            l3.key
-          );
-        return null;
-      })
-    });
-  VideoSection = ({video, media, filenameBase}) => {
-    if (!video?.bitRateList?.length) return null;
-    const cu = getBestCoverUrl(media) || '#';
-    return jsx(Fragment, {
-      children: [
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: '视频封面'
-            }),
-            jsx('div', {
-              className: styles.flexRow,
-              children: [
-                jsx('img', {
-                  src: cu,
-                  className: styles.imgCover
-                }),
-                jsx('div', {
-                  children: [
-                    jsx('p', {
-                      children: [
-                        jsx('strong', {
-                          children: '分辨率:'
-                        }),
-                        ' ',
-                        video.width,
-                        'x',
-                        video.height
-                      ]
-                    }),
-                    jsx('div', {
-                      style: {
-                        marginTop: 10
-                      },
-                      children: [
-                        jsx('a', {
-                          href: cu,
-                          target: '_blank',
-                          className: styles.btn,
-                          children: '新标签打开'
-                        }),
-                        jsx('a', {
-                          href: cu,
-                          download: normalizeFilename('cover_' + filenameBase + '.jpeg'),
-                          className: styles.btn,
-                          children: '下载封面'
-                        })
-                      ]
-                    })
-                  ]
-                })
-              ]
-            })
-          ]
-        }),
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: '视频源'
-            }),
-            jsx(Table, {
-              headers: ['清晰度', '分辨率', '编码', 'FPS', '码率', '大小', '操作'],
-              rows: video.bitRateList.map((v3) => [
-                v3.gearName,
-                v3.width + 'x' + v3.height,
-                (v3.isH265 ? 'H.265' : 'H.264') + (v3.format === 'dash' ? ' dash' : ''),
-                v3.fps,
-                (v3.bitRate / 1e3).toFixed(0),
-                formatters.size(v3.dataSize),
-                v3.playApi
-                  ? jsx(LaunchButtons, {
-                      url: v3.playApi
-                    })
-                  : '-'
-              ])
-            })
-          ]
-        })
-      ]
-    });
-  };
-  ImageSection = ({images}) => {
-    if (!images?.length) return null;
-    return jsx('fieldset', {
-      className: styles.fieldset,
-      children: [
-        jsx('legend', {
-          className: styles.legend,
-          children: ['图集 (', images.length, 'P)']
-        }),
-        jsx(Table, {
-          headers: ['#', '类型', '预览', '分辨率', '大小', '下载'],
-          rows: images.map((img, i3) => {
-            const iv = !!img.video;
-            const th = iv ? img.video.originCoverUrlList?.[0] : img.urlList?.[0];
-            const dl = iv ? img.video.playAddr?.[0]?.src : img.urlList?.[0];
-            return [
-              i3 + 1,
-              iv ? '视频' : '图片',
-              jsx('img', {
-                src: th,
-                className: styles.img,
-                loading: 'lazy'
-              }),
-              iv ? img.video.width + 'x' + img.video.height : img.width + 'x' + img.height,
-              iv ? formatters.size(img.video.dataSize) : '-',
-              dl
-                ? jsx('a', {
-                    href: dl,
-                    target: '_blank',
-                    children: '链接'
-                  })
-                : '-'
-            ];
-          })
-        })
-      ]
-    });
-  };
-  MusicSection = ({music}) => {
-    if (!music) return null;
-    const du = music.playUrl?.urlList?.[0] || '';
-    return jsx('fieldset', {
-      className: styles.fieldset,
-      children: [
-        jsx('legend', {
-          className: styles.legend,
-          children: '背景音乐'
-        }),
-        jsx('div', {
-          className: styles.flexRow,
-          children: [
-            jsx('img', {
-              src: music.coverThumb?.urlList?.[0],
-              style: {
-                width: 60,
-                height: 60,
-                borderRadius: 4
-              },
-              loading: 'lazy'
-            }),
-            jsx('div', {
-              style: {
-                flex: 1
-              },
-              children: [
-                jsx(KeyValue, {
-                  label: '标题',
-                  children: music.title
-                }),
-                jsx(KeyValue, {
-                  label: '作者',
-                  children: music.author
-                }),
-                jsx(KeyValue, {
-                  label: '时长',
-                  children: [music.duration, '秒']
-                }),
-                du &&
-                  jsx('a', {
-                    href: du,
-                    target: '_blank',
-                    className: styles.btn,
-                    children: '下载'
-                  }),
-                du &&
-                  jsx('audio', {
-                    controls: true,
-                    preload: 'metadata',
-                    style: {
-                      width: '100%'
-                    },
-                    children: jsx('source', {
-                      src: du
-                    })
-                  })
-              ]
-            })
-          ]
-        })
-      ]
-    });
-  };
-  MediaTab = ({media, filenameBase}) => {
-    if (!media)
-      return jsx('div', {
-        children: '无媒体信息'
-      });
-    return jsx('div', {
-      children: [
-        jsx(VideoSection, {
-          media,
-          video: media.video,
-          filenameBase
-        }),
-        jsx(ImageSection, {
-          images: media.images
-        }),
-        jsx(MusicSection, {
-          music: media.music
-        })
-      ]
-    });
-  };
-  AuthorTab = ({author}) => {
-    if (!author)
-      return jsx('div', {
-        children: '无作者信息'
-      });
-    return jsx(Fragment, {
-      children: [
-        jsx('div', {
-          className: styles.authorHeader,
-          children: [
-            jsx('img', {
-              src: author.avatarThumb?.urlList?.[0],
-              style: {
-                width: 80,
-                height: 80,
-                borderRadius: '50%'
-              }
-            }),
-            jsx('div', {
-              children: [
-                jsx('h3', {
-                  children: author.nickname
-                }),
-                jsx('a', {
-                  href: 'https://www.douyin.com/user/' + author.secUid,
-                  target: '_blank',
-                  className: styles.btn,
-                  children: '访问主页'
-                })
-              ]
-            })
-          ]
-        }),
-        jsx(KeyValue, {
-          label: '认证',
-          children: author.customVerify || author.enterpriseVerifyReason
-        }),
-        jsx(Copyable, {
-          label: 'UID',
-          value: author.uid
-        }),
-        jsx(Copyable, {
-          label: 'SecUID',
-          value: author.secUid
-        }),
-        jsx(KeyValue, {
-          label: '粉丝数',
-          children: formatters.num(author.followerCount)
-        }),
-        jsx(KeyValue, {
-          label: '获赞数',
-          children: formatters.num(author.totalFavorited)
-        })
-      ]
-    });
-  };
-  PostTab = ({media}) =>
-    jsx(Fragment, {
-      children: [
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: '描述'
-            }),
-            jsx('div', {
-              style: {
-                whiteSpace: 'pre-wrap',
-                lineHeight: 1.5
-              },
-              children: media.desc || '无描述'
-            })
-          ]
-        }),
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: '数据统计'
-            }),
-            jsx(KeyValue, {
-              label: '发布时间',
-              children: formatters.ts(media.createTime)
-            }),
-            jsx(Copyable, {
-              label: '分享链接',
-              value: media.shareInfo?.shareUrl
-            }),
-            jsx(KeyValue, {
-              label: '点赞',
-              children: formatters.num(media.stats?.diggCount)
-            }),
-            jsx(KeyValue, {
-              label: '评论',
-              children: formatters.num(media.stats?.commentCount)
-            }),
-            jsx(KeyValue, {
-              label: '收藏',
-              children: formatters.num(media.stats?.collectCount)
-            }),
-            jsx(KeyValue, {
-              label: '分享',
-              children: formatters.num(media.stats?.shareCount)
-            })
-          ]
-        }),
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: 'ID信息'
-            }),
-            jsx(Copyable, {
-              label: 'Aweme ID',
-              value: media.awemeId
-            }),
-            jsx(Copyable, {
-              label: 'Group ID',
-              value: media.groupId
-            })
-          ]
-        }),
-        jsx('fieldset', {
-          className: styles.fieldset,
-          children: [
-            jsx('legend', {
-              className: styles.legend,
-              children: '权限/状态'
-            }),
-            jsx(KeyValue, {
-              label: '允许评论',
-              children: media.awemeControl?.canComment ? '是' : '否'
-            }),
-            jsx(KeyValue, {
-              label: '允许分享',
-              children: media.awemeControl?.canShare ? '是' : '否'
-            }),
-            jsx(KeyValue, {
-              label: '允许下载',
-              children: media.download?.allowDownload ? '是' : '否'
-            }),
-            jsx(KeyValue, {
-              label: '私密视频',
-              children: media.isPrivate ? '是' : '否'
-            })
-          ]
-        })
-      ]
-    });
-  JsonTab = ({data}) => {
-    const ref = A2(null);
-    const sel = () => {
-      const r3 = document.createRange();
-      r3.selectNodeContents(ref.current);
-      const s5 = window.getSelection();
-      s5.removeAllRanges();
-      s5.addRange(r3);
-    };
-    return jsx('fieldset', {
-      style: {
-        overflow: 'hidden',
-        border: '1px solid #ddd',
-        borderRadius: '4px',
-        padding: 10,
-        maxHeight: '100%'
-      },
-      children: [
-        jsx('legend', {
-          className: styles.legend,
-          children: [
-            '原始数据',
-            jsx('button', {
-              onClick: sel,
-              className: styles.btn,
-              children: '全选'
-            }),
-            jsx('button', {
-              onClick: () => console.log(data),
-              className: styles.btn,
-              children: 'Console Log'
-            })
-          ]
-        }),
-        jsx('pre', {
-          className: styles.jsonPre,
-          children: jsx('code', {
-            ref,
-            children: JSON.stringify(data, null, 2)
-          })
-        })
-      ]
-    });
-  };
-  DanmakuTab = () => {
-    const [list, setList] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const fetchDm = () => {
-      try {
-        setLoading(true);
-        const p3 = window.player;
-        if (!p3?.danmaku?.main) {
-          setList([]);
-          return;
-        }
-        const raw = p3.danmaku.main.data || [];
-        const f4 = raw.map((item, i3) => ({
-          index: i3 + 1,
-          startTimeStr: msToAssTime(item.start),
-          text: item.text || '',
-          uid: item.user_id || 0,
-          score: item.score || 0
-        }));
-        setList(f4);
-      } catch (err) {
-        console.error(err);
-        setList([]);
-      } finally {
-        setLoading(false);
-      }
-    };
-    useEffect(() => {
-      fetchDm();
-    }, []);
-    const copyAll = () => {
-      navigator.clipboard.writeText(list.map((i3) => i3.text).join('\n'));
-      alert('已复制' + list.length + '条');
-    };
-    return jsx('div', {
-      className: styles.danmakuContainer,
-      children: [
-        jsx('div', {
-          className: styles.danmakuHeader,
-          children: [
-            jsx('h4', {
-              className: styles.danmakuTitle,
-              children: ['弹幕列表(', list.length, '条)']
-            }),
-            jsx('div', {
-              className: styles.danmakuButtonGroup,
-              children: [
-                jsx('button', {
-                  className: styles.btn,
-                  onClick: fetchDm,
-                  disabled: loading,
-                  children: '刷新'
-                }),
-                jsx('button', {
-                  className: styles.btn,
-                  onClick: copyAll,
-                  disabled: list.length === 0,
-                  children: '复制全部'
-                })
-              ]
-            })
-          ]
-        }),
-        loading &&
-          jsx('div', {
-            className: styles.danmakuEmpty,
-            children: '加载中...'
-          }),
-        !loading &&
-          list.length === 0 &&
-          jsx('div', {
-            className: styles.danmakuEmpty,
-            children: '暂无弹幕'
-          }),
-        !loading &&
-          list.length > 0 &&
-          jsx('div', {
-            className: styles.danmakuTableWrapper,
-            children: jsx('table', {
-              className: styles.table,
-              children: [
-                jsx('thead', {
-                  children: jsx('tr', {
-                    children: [
-                      jsx('th', {
-                        className: styles.th,
-                        children: '#'
-                      }),
-                      jsx('th', {
-                        className: styles.th,
-                        children: '时间'
-                      }),
-                      jsx('th', {
-                        className: styles.th,
-                        children: 'UID'
-                      }),
-                      jsx('th', {
-                        className: styles.th,
-                        children: '内容'
-                      }),
-                      jsx('th', {
-                        className: styles.th,
-                        children: '评分'
-                      }),
-                      jsx('th', {
-                        className: styles.th,
-                        children: '操作'
-                      })
-                    ]
-                  })
-                }),
-                jsx('tbody', {
-                  children: list.map((item) =>
-                    jsx(
-                      'tr',
-                      {
-                        children: [
-                          jsx('td', {
-                            className: styles.td,
-                            children: item.index
-                          }),
-                          jsx('td', {
-                            className: styles.td,
-                            children: item.startTimeStr
-                          }),
-                          jsx('td', {
-                            className: styles.td,
-                            children: item.uid
-                          }),
-                          jsx('td', {
-                            className: styles.td,
-                            children: item.text
-                          }),
-                          jsx('td', {
-                            className: styles.td,
-                            children: item.score.toFixed(2)
-                          }),
-                          jsx('td', {
-                            className: styles.td,
-                            children: jsx('button', {
-                              className: styles.btn,
-                              onClick: () => navigator.clipboard.writeText(item.text),
-                              children: '复制'
-                            })
-                          })
-                        ]
-                      },
-                      item.index
-                    )
-                  )
-                })
-              ]
-            })
-          })
-      ]
-    });
-  };
-  tabs = [
-    {
-      id: 'media',
-      title: '媒体资源',
-      Comp: MediaTab
-    },
-    {
-      id: 'author',
-      title: '作者信息',
-      Comp: AuthorTab
-    },
-    {
-      id: 'post',
-      title: '作品信息',
-      Comp: PostTab
-    },
-    {
-      id: 'danmaku',
-      title: '弹幕列表',
-      Comp: DanmakuTab
-    },
-    {
-      id: 'json',
-      title: 'JSON',
-      Comp: JsonTab
-    }
-  ];
-  MediaDetailModalApp = ({media, filenameBase}) => {
-    const [tab, setTab] = useState('media');
-    const t3 = tabs.find((t4) => t4.id === tab);
-    const props = (id) => {
-      switch (id) {
-        case 'author':
-          return {
-            author: media.authorInfo
-          };
-        case 'json':
-          return {
-            data: media
-          };
-        default:
-          return {
-            media,
-            filenameBase
-          };
-      }
-    };
-    const Comp = t3.Comp;
-    return jsx('div', {
-      className: styles.container,
-      children: [
-        jsx('nav', {
-          className: styles.nav,
-          children: tabs.map((t4) =>
-            jsx(
-              'button',
-              {
-                onClick: () => setTab(t4.id),
-                className: navBtnClass(tab === t4.id),
-                children: t4.title
-              },
-              t4.id
-            )
-          )
-        }),
-        jsx('div', {
-          className: styles.content,
-          children: jsx(Comp, {
-            ...props(tab)
-          })
-        })
-      ]
-    });
   };
   // ─── src/ui/eagle/EaglePicker.tsx · Eagle 文件夹 / 标签选择器 ───────
   var EaglePickerApp, openEaglePicker, closeEaglePicker, eaglePickerRoot, eaglePickerCss, EAGLE_PICKER_SPLIT;
@@ -3846,7 +2205,7 @@ return (${body})`
           children: [
             jsx('legend', {
               className: configModalStyles.legend,
-              children: '视频下载设置'
+              children: '视频清晰度'
             }),
             jsx('div', {
               className: configModalStyles.row,
@@ -3946,7 +2305,7 @@ return (${body})`
             }),
             jsx('div', {
               className: configModalStyles.hintText,
-              children: '注意：实际下载时根据可用地址匹配，并非所有视频都提供所有编码。'
+              children: '注意：推送时按可用地址匹配，并非所有视频都提供所有编码。'
             })
           ]
         }),
@@ -3956,49 +2315,6 @@ return (${body})`
             jsx('legend', {
               className: configModalStyles.legend,
               children: '快捷键'
-            }),
-            jsx('div', {
-              className: configModalStyles.row,
-              children: [
-                jsx('span', {
-                  className: configModalStyles.label,
-                  children: '启用快捷键'
-                }),
-                jsx('label', {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: theme.spacing.sm,
-                    cursor: 'pointer'
-                  },
-                  children: [
-                    jsx('input', {
-                      type: 'checkbox',
-                      checked: cfg.enable_download_shortcut,
-                      onChange: (e3) => update(() => (cfg.enable_download_shortcut = e3.target.checked))
-                    }),
-                    jsx('span', {
-                      children: '启用下载快捷键'
-                    })
-                  ]
-                })
-              ]
-            }),
-            jsx('div', {
-              className: configModalStyles.row,
-              children: [
-                jsx('span', {
-                  className: configModalStyles.label,
-                  children: '下载快捷键'
-                }),
-                jsx('input', {
-                  className: configModalStyles.input,
-                  value: cfg.download_shortcut,
-                  placeholder: 'M / Ctrl+Shift+M',
-                  disabled: !cfg.enable_download_shortcut,
-                  onChange: (e3) => update(() => (cfg.download_shortcut = e3.target.value))
-                })
-              ]
             }),
             jsx('div', {
               className: configModalStyles.row,
@@ -4160,276 +2476,13 @@ return (${body})`
     })
   };
   DownloaderConfigTab = ({cfg, onChange}) => {
-    const [dlType, setDlType] = useState(cfg.using_downloader);
+    const dlType = 'eagle';
     const [, forceRender] = useState(0);
-    useEffect(() => {
-      setDlType(cfg.using_downloader);
-    }, [cfg.using_downloader]);
     const dc = cfg.downloader_config || {};
     const notify = () => {
       forceRender((v3) => v3 + 1);
       onChange();
     };
-    const setField = (path, val) => {
-      val = val.replace(/\\/g, '/');
-      const parts = path.split('.');
-      let obj = dc[dlType];
-      if (!obj) {
-        obj = {};
-        dc[dlType] = obj;
-      }
-      for (let i3 = 0; i3 < parts.length - 1; i3++) {
-        if (typeof obj[parts[i3]] !== 'object') obj[parts[i3]] = {};
-        obj = obj[parts[i3]];
-      }
-      obj[parts[parts.length - 1]] = val;
-      cfg.downloader_config = {
-        ...dc
-      };
-      notify();
-    };
-    const rawDcfg = dc[dlType] || {};
-    const downloaderDefaults = Config.default_features().downloader_config[dlType] || {};
-    const dcfg = {
-      ...downloaderDefaults,
-      ...rawDcfg,
-      dir: {
-        ...(downloaderDefaults.dir || {}),
-        ...(rawDcfg.dir || {})
-      }
-    };
-    const renderBrowserImageFields = () =>
-      jsx(Fragment, {
-        children: [
-          jsx('div', {
-            className: configModalStyles.hintText,
-            children:
-              '以下图片转码/压缩配置仅在“浏览器下载”时生效。使用外部下载器时，脚本只能把原图地址交给下载器，无法自动转码或压缩。'
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '转码格式'
-              }),
-              jsx('select', {
-                className: configModalStyles.select,
-                value: cfg.image_convert_codecs,
-                onChange: (e3) => {
-                  cfg.image_convert_codecs = e3.target.value;
-                  notify();
-                },
-                children: [
-                  jsx('option', {
-                    value: 'default',
-                    children: '默认'
-                  }),
-                  jsx('option', {
-                    value: 'png',
-                    children: 'PNG'
-                  }),
-                  jsx('option', {
-                    value: 'jpg',
-                    children: 'JPG'
-                  }),
-                  jsx('option', {
-                    value: 'webp',
-                    children: 'WebP'
-                  })
-                ]
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '尺寸限制'
-              }),
-              jsx('select', {
-                className: configModalStyles.select,
-                value: cfg.image_resize_codecs,
-                onChange: (e3) => {
-                  cfg.image_resize_codecs = e3.target.value;
-                  notify();
-                },
-                children: [
-                  jsx('option', {
-                    value: 'default',
-                    children: '默认'
-                  }),
-                  jsx('option', {
-                    value: '2k_max',
-                    children: '2K(2048px)'
-                  }),
-                  jsx('option', {
-                    value: '1k_max',
-                    children: '1K(1024px)'
-                  }),
-                  jsx('option', {
-                    value: '960_max',
-                    children: '960px'
-                  }),
-                  jsx('option', {
-                    value: '640_max',
-                    children: '640px'
-                  }),
-                  jsx('option', {
-                    value: '512_max',
-                    children: '512px'
-                  })
-                ]
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.flexBetween,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '图片质量'
-              }),
-              jsx('span', {
-                className: configModalStyles.rangeValue,
-                children: [cfg.image_quality, '%']
-              })
-            ]
-          }),
-          jsx('input', {
-            className: configModalStyles.range,
-            type: 'range',
-            min: '1',
-            max: '100',
-            value: cfg.image_quality,
-            onChange: (e3) => {
-              cfg.image_quality = Number(e3.target.value);
-              notify();
-            }
-          }),
-          jsx('div', {
-            className: configModalStyles.hintText,
-            children: '压缩率仅当转码或尺寸压缩开启时生效，推荐 60% 以上。'
-          })
-        ]
-      });
-    const defaultDirs = downloaderDefaults.dir || {};
-    const renderDirFields = () =>
-      jsx(Fragment, {
-        children: [
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '视频目录'
-              }),
-              jsx('input', {
-                className: configModalStyles.input,
-                value: dcfg.dir?.video || defaultDirs.video || '',
-                onChange: (e3) => setField('dir.video', e3.target.value)
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '图片目录'
-              }),
-              jsx('input', {
-                className: configModalStyles.input,
-                value: dcfg.dir?.image || defaultDirs.image || '',
-                onChange: (e3) => setField('dir.image', e3.target.value)
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
-                children: '其他目录'
-              }),
-              jsx('input', {
-                className: configModalStyles.input,
-                value: dcfg.dir?.other || defaultDirs.other || '',
-                onChange: (e3) => setField('dir.other', e3.target.value)
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.hintText,
-            children: [
-              '可用变量：',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${user_dir}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${nickname}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${uid}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${aweme_id}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${desc}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${filename}'
-              }),
-              ' ',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '${filename_base}'
-              }),
-              jsx('br', {}),
-              '使用模板字符串语法，如：',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: '`./douyin/${user_dir}/videos`'
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.hintText,
-            children: [
-              '预览视频目录：',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: previewDirPath(dcfg.dir?.video || defaultDirs.video || '')
-              }),
-              jsx('br', {}),
-              '预览图片目录：',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: previewDirPath(dcfg.dir?.image || defaultDirs.image || '')
-              }),
-              jsx('br', {}),
-              '预览其他目录：',
-              jsx('span', {
-                className: configModalStyles.codeBlock,
-                children: previewDirPath(dcfg.dir?.other || defaultDirs.other || '')
-              })
-            ]
-          })
-        ]
-      });
     // ── Eagle 推送配置：目录与标签改用弹层选择（弹层自行拉取 Eagle 数据） ──
     const eagleCfg = (cfg.downloader_config || {}).eagle || {};
     const setEagleField = (patch) => {
@@ -4485,7 +2538,7 @@ return (${body})`
         alert(
           '重建失败：' +
             (err && err.message ? err.message : err) +
-            '\n请确认 Eagle 正在运行，且「下载器配置 → Eagle」里的服务地址正确。'
+            '\n请确认 Eagle 正在运行，且「Eagle 配置」里的服务地址正确。'
         );
       }
     };
@@ -4646,14 +2699,14 @@ return (${body})`
                 }
               }),
               jsx('span', {
-                children: '下载原图（优先取原图地址，取不到时回退到展示图）'
+                children: '使用原图（优先取原图地址，取不到时回退到展示图）'
               })
             ]
           }),
           jsx('div', {
             className: configModalStyles.hintText,
             children:
-              '「动图」指图文作品里的实况图（一张静态图 + 一段预览 MP4）。高清图取静态图地址（通常为 webp，分辨率明显更高）；动图取那段 MP4（会动，但分辨率较低）。对所有下载器（含 Eagle）生效。'
+              '「动图」指图文作品里的实况图（一张静态图 + 一段预览 MP4）。高清图取静态图地址（通常为 webp，分辨率明显更高）；动图取那段 MP4（会动，但分辨率较低）。对推送生效。'
           })
         ]
       });
@@ -4850,36 +2903,6 @@ return (${body})`
             children: [
               jsx('span', {
                 className: configModalStyles.label,
-                children: '请求头'
-              }),
-              jsx('label', {
-                style: {
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: theme.spacing.sm,
-                  cursor: 'pointer'
-                },
-                children: [
-                  jsx('input', {
-                    type: 'checkbox',
-                    checked: eagleCfg.send_referer !== false,
-                    onChange: (e3) =>
-                      setEagleField({
-                        send_referer: e3.target.checked
-                      })
-                  }),
-                  jsx('span', {
-                    children: '给抖音 CDN 补 Referer / User-Agent（推荐开启）'
-                  })
-                ]
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
                 children: '播放页'
               }),
               jsx('label', {
@@ -4914,65 +2937,6 @@ return (${body})`
       });
     return jsx('div', {
       children: [
-        jsx('fieldset', {
-          className: configModalStyles.fieldset,
-          children: [
-            jsx('legend', {
-              className: configModalStyles.legend,
-              children: '下载器'
-            }),
-            jsx('div', {
-              className: configModalStyles.row,
-              children: [
-                jsx('span', {
-                  className: configModalStyles.label,
-                  children: '类型'
-                }),
-                jsx('select', {
-                  className: configModalStyles.select,
-                  value: dlType,
-                  onChange: (e3) => {
-                    const next = e3.target.value;
-                    setDlType(next);
-                    cfg.using_downloader = next;
-                    notify();
-                  },
-                  children: [
-                    jsx('option', {
-                      value: 'browser',
-                      children: '浏览器'
-                    }),
-                    jsx('option', {
-                      value: 'eagle',
-                      children: 'Eagle（推送到素材库）'
-                    }),
-                    jsx('option', {
-                      value: 'idm',
-                      children: 'IDM'
-                    }),
-                    jsx('option', {
-                      value: 'aria2',
-                      children: 'Aria2'
-                    }),
-                    jsx('option', {
-                      value: 'bc',
-                      children: 'BitComet'
-                    }),
-                    jsx('option', {
-                      value: 'abdm',
-                      children: 'AB Download Manager'
-                    })
-                  ]
-                })
-              ]
-            }),
-            jsx('div', {
-              className: configModalStyles.hintText,
-              children:
-                '切换下载器会立即显示对应配置，保存后才会用于实际下载。使用外部下载器（含 Eagle）时，图片压缩转码不可用。'
-            })
-          ]
-        }),
         jsx('fieldset', {
           className: configModalStyles.fieldset,
           children: [
@@ -5229,335 +3193,6 @@ return (${body})`
               renderEagleFields()
             ]
           }),
-        dlType === 'browser' &&
-          jsx('fieldset', {
-            className: configModalStyles.fieldset,
-            children: [
-              jsx('legend', {
-                className: configModalStyles.legend,
-                children: '浏览器下载（图片转码压缩）'
-              }),
-              renderBrowserImageFields()
-            ]
-          }),
-        dlType === 'abdm' &&
-          jsx('fieldset', {
-            className: configModalStyles.fieldset,
-            children: [
-              jsx('legend', {
-                className: configModalStyles.legend,
-                children: 'AB Download Manager'
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Domain'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.domain || '',
-                    onChange: (e3) => setField('domain', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Port'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.port || '',
-                    onChange: (e3) => setField('port', e3.target.value)
-                  })
-                ]
-              }),
-              renderDirFields()
-            ]
-          }),
-        dlType === 'aria2' &&
-          jsx('fieldset', {
-            className: configModalStyles.fieldset,
-            children: [
-              jsx('legend', {
-                className: configModalStyles.legend,
-                children: 'Aria2'
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Domain'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.domain || 'http://localhost',
-                    onChange: (e3) => setField('domain', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Port'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.port || '6800',
-                    onChange: (e3) => setField('port', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Path'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.path || '/jsonrpc',
-                    onChange: (e3) => setField('path', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Token'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.token || '',
-                    onChange: (e3) => setField('token', e3.target.value)
-                  })
-                ]
-              }),
-              renderDirFields()
-            ]
-          }),
-        dlType === 'idm' &&
-          jsx('fieldset', {
-            className: configModalStyles.fieldset,
-            children: [
-              jsx('legend', {
-                className: configModalStyles.legend,
-                children: 'IDM'
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'ID'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.id || '1',
-                    onChange: (e3) => setField('id', e3.target.value)
-                  })
-                ]
-              })
-            ]
-          }),
-        dlType === 'bc' &&
-          jsx('fieldset', {
-            className: configModalStyles.fieldset,
-            children: [
-              jsx('legend', {
-                className: configModalStyles.legend,
-                children: 'BitComet'
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Domain'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.domain || 'http://localhost',
-                    onChange: (e3) => setField('domain', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Port'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.port || '8080',
-                    onChange: (e3) => setField('port', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Path'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.path || '/panel/task_add_httpftp_result',
-                    onChange: (e3) => setField('path', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Auth Name'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    value: dcfg.authName || '',
-                    onChange: (e3) => setField('authName', e3.target.value)
-                  })
-                ]
-              }),
-              jsx('div', {
-                className: configModalStyles.row,
-                children: [
-                  jsx('span', {
-                    className: configModalStyles.label,
-                    children: 'Auth Pass'
-                  }),
-                  jsx('input', {
-                    className: configModalStyles.input,
-                    type: 'password',
-                    value: dcfg.authPass || '',
-                    onChange: (e3) => setField('authPass', e3.target.value)
-                  })
-                ]
-              }),
-              renderDirFields()
-            ]
-          }),
-        jsx('div', {
-          className: configModalStyles.hintText,
-          children: '选择下载器后填写对应配置；浏览器下载不需要额外连接配置，但可使用上面的图片转码/压缩设置。'
-        })
-      ]
-    });
-  };
-  HistoryTab = () => {
-    const [hist, setHist] = useState([]);
-    useEffect(() => {
-      setHist(DownloadHistory.get());
-    }, []);
-    const clearHist = () => {
-      if (!confirm('确认清空所有下载记录？')) return;
-      DownloadHistory.clear();
-      setHist([]);
-    };
-    return jsx('div', {
-      children: [
-        jsx('div', {
-          className: configModalStyles.flexBetween,
-          style: {
-            marginBottom: theme.spacing.md
-          },
-          children: [
-            jsx('span', {
-              style: {
-                fontWeight: 'bold',
-                fontSize: theme.fontSize.sm
-              },
-              children: '下载记录（最多50条）'
-            }),
-            hist.length > 0 &&
-              jsx('button', {
-                className: configModalStyles.btnDanger,
-                onClick: clearHist,
-                children: '清空'
-              })
-          ]
-        }),
-        hist.length === 0
-          ? jsx('div', {
-              style: {
-                textAlign: 'center',
-                padding: theme.spacing.xl,
-                color: theme.colors.textDim
-              },
-              children: '暂无下载记录'
-            })
-          : jsx('table', {
-              className: configModalStyles.table,
-              children: [
-                jsx('thead', {
-                  children: jsx('tr', {
-                    children: [
-                      jsx('th', {
-                        className: configModalStyles.th,
-                        children: '描述'
-                      }),
-                      jsx('th', {
-                        className: configModalStyles.th,
-                        children: '分享链接'
-                      }),
-                      jsx('th', {
-                        className: configModalStyles.th,
-                        children: '下载时间'
-                      })
-                    ]
-                  })
-                }),
-                jsx('tbody', {
-                  children: hist.map((h3, i3) =>
-                    jsx(
-                      'tr',
-                      {
-                        children: [
-                          jsx('td', {
-                            className: configModalStyles.td,
-                            children: h3.desc || '(无描述)'
-                          }),
-                          jsx('td', {
-                            className: configModalStyles.td,
-                            children: h3.shareUrl
-                              ? jsx('a', {
-                                  href: h3.shareUrl,
-                                  target: '_blank',
-                                  rel: 'noopener noreferrer',
-                                  style: {
-                                    color: theme.colors.primary
-                                  },
-                                  children: '链接'
-                                })
-                              : '-'
-                          }),
-                          jsx('td', {
-                            className: configModalStyles.td,
-                            children: h3.downloadTime ? new Date(h3.downloadTime).toLocaleString() : '-'
-                          })
-                        ]
-                      },
-                      i3
-                    )
-                  )
-                })
-              ]
-            })
       ]
     });
   };
@@ -5569,14 +3204,9 @@ return (${body})`
     },
     {
       id: 'downloader',
-      title: '下载器配置',
+      title: 'Eagle 配置',
       Comp: DownloaderConfigTab
     },
-    {
-      id: 'history',
-      title: '下载历史',
-      Comp: HistoryTab
-    }
   ];
   ConfigModalApp = ({config, modal}) => {
     const [tab, setTab] = useState('settings');
@@ -5632,7 +3262,7 @@ return (${body})`
       setOriginal(latest);
     };
     const onResetDefaults = () => {
-      if (!confirm('确定重置为默认配置？此操作会覆盖当前所有配置，包括下载器、图片、文件命名等。')) return;
+      if (!confirm('确定重置为默认配置？此操作会覆盖当前所有配置，包括推送、文件命名等。')) return;
       setCfg(Config.default_features());
     };
     const t3 = tabs2.find((t4) => t4.id === tab);
@@ -5698,129 +3328,6 @@ return (${body})`
       ]
     });
   };
-  // ─── src/core/ImageProcessor.ts · 图片处理（缩放 / 转码 / 取原图） ──
-  class ImageProcessor {
-    constructor(config = {}) {
-      this.resizeMap = {
-        '2k_max': 2048,
-        '1k_max': 1024,
-        '960_max': 960,
-        '640_max': 640,
-        '512_max': 512
-      };
-      this.config = {
-        image_convert_codecs: 'default',
-        image_resize_codecs: 'default',
-        image_quality: 80,
-        ...config
-      };
-    }
-    /**
-     * 根据配置判断是否需要压缩转码
-     */
-    is_need_convert(width, height) {
-      const {image_convert_codecs, image_resize_codecs} = this.config;
-      const need_format = image_convert_codecs !== 'default';
-      const resize_target = this.resizeMap[image_resize_codecs] ?? Infinity;
-      const need_resize = width > resize_target || height > resize_target;
-      return need_format || need_resize;
-    }
-    /**
-     * 主入口
-     */
-    async process(file) {
-      const bitmap = await createImageBitmap(file);
-      let {width, height} = bitmap;
-      if (!this.is_need_convert(width, height)) {
-        return {
-          blob: file
-        };
-      }
-      ({width, height} = this._resize(width, height));
-      const canvas = this._createCanvas(width, height);
-      const ctx = canvas.getContext('2d');
-      const outputType = this._getOutputType(file.type);
-      if (outputType === 'image/jpeg') {
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, width, height);
-      }
-      ctx.drawImage(bitmap, 0, 0, width, height);
-      const blob = await this._toBlob(canvas, outputType);
-      return {
-        blob,
-        outputType
-      };
-    }
-    /**
-     * resize 逻辑
-     * @private
-     */
-    _resize(width, height) {
-      const mode = this.config.image_resize_codecs;
-      const maxEdge = this.resizeMap[mode];
-      if (!maxEdge)
-        return {
-          width,
-          height
-        };
-      const scale = Math.min(1, maxEdge / Math.max(width, height));
-      return {
-        width: Math.round(width * scale),
-        height: Math.round(height * scale)
-      };
-    }
-    /**
-     * canvas 创建（兼容 fallback）
-     * @private
-     */
-    _createCanvas(width, height) {
-      if (typeof OffscreenCanvas !== 'undefined') {
-        return new OffscreenCanvas(width, height);
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      return canvas;
-    }
-    /**
-     * 输出格式决策
-     * @private
-     */
-    _getOutputType(inputType) {
-      const codec = this.config.image_convert_codecs;
-      if (codec === 'png') return 'image/png';
-      if (codec === 'jpg') return 'image/jpeg';
-      if (codec === 'webp') return 'image/webp';
-      if (inputType === 'image/png') return 'image/png';
-      if (inputType === 'image/webp') return 'image/webp';
-      return 'image/jpeg';
-    }
-    /**
-     * 质量归一化
-     * @private
-     */
-    _normalizeQuality() {
-      const q3 = this.config.image_quality;
-      if (!q3) return 0.8;
-      return Math.min(1, Math.max(0.1, q3 / 100));
-    }
-    /**
-     * toBlob 封装（兼容 HTMLCanvas）
-     * @private
-     */
-    _toBlob(canvas, type) {
-      const quality = this._normalizeQuality();
-      if (canvas.convertToBlob) {
-        return canvas.convertToBlob({
-          type,
-          quality
-        });
-      }
-      return new Promise((resolve) => {
-        canvas.toBlob((b) => resolve(b), type, quality);
-      });
-    }
-  }
   // ─── src/core/eagle/EagleClient.ts · Eagle 本地 API 客户端 ──────────
   var _EagleClient, getEagleClient, eagleClientSingleton, EAGLE_DEFAULT_BASE_URL, EAGLE_API_MAP, EAGLE_MEDIA_HOSTS;
   EAGLE_DEFAULT_BASE_URL = 'http://127.0.0.1:41595';
@@ -6340,7 +3847,7 @@ return (${body})`
     static async waitUntilIndexed(client, task, options = {}) {
       const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 120000;
       // 素材已经出现在库里、只是 size 还是 0 时，最多再多等这么久就放行：
-      // Eagle 有些直链入库的条目 size 会一直是 0，死等只会让整批卡在「内容下载中」。
+      // Eagle 有些直链入库的条目 size 会一直是 0，死等只会让整批卡在「内容推送中」。
       const readyTimeoutMs = Number(options.readyTimeoutMs) > 0 ? Number(options.readyTimeoutMs) : 15000;
       const intervalMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : 600;
       const started = Date.now();
@@ -6428,281 +3935,16 @@ return (${body})`
   function sanitizeFileExtension(ext) {
     return ext.match(/[a-z0-9]+/i)?.[0].toLowerCase() ?? '';
   }
-  // ─── src/core/download/Downloader.ts · 下载器（分流各平台） ─────────
+  // ─── src/core/download/Downloader.ts · 推送器（统一推送到 Eagle） ─────────
   class Downloader {
-    /**
-     * 将 WebP 图片转换为 PNG 格式
-     */
-    async convertWebPToPNG(blob) {
-      const img = new Image();
-      img.src = URL.createObjectURL(blob);
-      await new Promise((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = reject;
-      });
-      const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(img.src);
-      return new Promise((resolve) => {
-        canvas.toBlob((b) => resolve(b), 'image/png');
-      });
-    }
-    /**
-     * 获取请求头
-     */
-    async get_headers(url) {
-      try {
-        const response = await fetch(url, {
-          method: 'HEAD'
-        });
-        if (!response.ok) return new Headers();
-        return response.headers;
-      } catch {
-        return new Headers();
-      }
-    }
-    /**
-     * 根据请求头猜测完整文件名
-     */
-    async prepare_filename(dl_url, filename_input = '', options = {}) {
-      let url = dl_url;
-      if (url.startsWith('//')) {
-        url = window.location.protocol + url;
-      }
-      const headers = options.mediaType === 'video' ? new Headers() : await this.get_headers(url);
-      const content_disposition = headers.get('content-disposition') || '';
-      const content_type = headers.get('content-type') || '';
-      const content_length = headers.get('content-length') || '';
-      const imagex_fmt = headers.get('Imagex-Fmt') || '';
-      const mimeType = parseMimeType(content_type);
-      const imagexFmt = imagex_fmt.toLowerCase();
-      const isWebP = imagexFmt.includes('webp') || url.toLowerCase().includes('.webp') || mimeType.includes('webp');
-      const isImage =
-        options.mediaType === 'image' ||
-        (options.mediaType !== 'video' && (!!imagex_fmt || mimeType.startsWith('image/') || isWebP));
-      const isVideo = options.mediaType === 'video' || mimeType.startsWith('video/');
-      let fileExtGuess = mimeType.split('/')[1]?.toLowerCase();
-      if (isWebP) fileExtGuess = 'webp';
-      else if (imagexFmt.includes('png')) fileExtGuess = 'png';
-      else if (imagexFmt.includes('jpeg') || imagexFmt.includes('jpg')) fileExtGuess = 'jpg';
-      if (!fileExtGuess && isImage) fileExtGuess = 'jpg';
-      else if (!fileExtGuess) fileExtGuess = 'bin';
-      let determinedFileExt = sanitizeFileExtension(fileExtGuess);
-      if (options.mediaType === 'video') {
-        determinedFileExt = 'mp4';
-      } else if (content_disposition) {
-        const m3 = content_disposition.match(/filename="(.+)"$/i);
-        if (m3) {
-          const fe = sanitizeFileExtension(m3[1].split('.').pop() ?? '');
-          if (fe) determinedFileExt = fe;
-        }
-      }
-      let filename = normalizeFilename(filename_input || new URL(url).pathname.split('/').pop() || 'download');
-      if (filename.endsWith('.image')) filename = filename.slice(0, -'.image'.length);
-      filename = normalizeFilename(filename);
-      let filename_base = normalizeBasename(filename.replace(/\.[^/.]+$/, ''));
-      const re = new RegExp('\\.' + determinedFileExt + '$', 'i');
-      if (!re.test(filename)) filename = normalizeFilename(filename_base + '.' + determinedFileExt);
-      filename = normalizeFilename(filename);
-      filename_base = normalizeBasename(filename.replace(/\.[^/.]+$/, ''));
-      return {
-        filename,
-        ext: determinedFileExt,
-        isImage,
-        isVideo,
-        isWebP,
-        headers,
-        content_length,
-        content_type,
-        filename_base
-      };
-    }
-    /**
-     * 预下载文件
-     *
-     * PS: 这一步其实没有下载，而是通过浏览器的缓存读取了
-     * PSS: 并且如果浏览器没有缓存，似乎会报错，因为server那边会校验cookie，我们没带上
-     */
-    async prepare_download_file(dl_url, filename_input = '', options = {}) {
-      const meta = await this.prepare_filename(dl_url, filename_input, options);
-      const response = await fetch(dl_url);
-      if (!response.ok) {
-        return {
-          ok: false,
-          error_msg: 'Failed to fetch the file: ' + response.status
-        };
-      }
-      const blob = await response.blob();
-      return {
-        blob,
-        filename: meta.filename,
-        filename_base: meta.filename_base,
-        isImage: meta.isImage,
-        isWebP: meta.isWebP,
-        content_type: meta.content_type,
-        fileExt: meta.ext,
-        ok: true
-      };
-    }
-    /**
-     * 使用浏览器下载 Blob
-     */
-    async download_blob(blob, filename) {
-      const link = document.createElement('a');
-      link.style.display = 'none';
-      link.download = normalizeFilename(filename);
-      link.href = URL.createObjectURL(blob);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(link.href);
-    }
-    /**
-     * 下载后处理：转码、压缩图片
-     */
-    async download_postprocess(blob, content_type, options = {}) {
-      const looksLikeImage =
-        parseMimeType(content_type).startsWith('image/') ||
-        blob.type.startsWith('image/') ||
-        options.isImage ||
-        options.isWebP;
-      if (looksLikeImage) {
-        const processor = new ImageProcessor(Config.global.clone_features());
-        return processor.process(blob);
-      }
-      return {
-        blob
-      };
-    }
-    /**
-     * 使用浏览器下载数据
-     *
-     * 下载文件流程:
-     * 1. 预下载为 blob，读取元信息
-     * 2. 如果是 webp 图片，尝试转为 png 图片
-     * 3. 下载 blob
-     */
-    async download_using_browser(url, filename_input, options = {}) {
-      let blob;
-      let filename;
-      try {
-        const result = await this.prepare_download_file(url, filename_input, options);
-        if (!result.ok)
-          return {
-            ok: false,
-            error_msg: result.error_msg || '预下载失败'
-          };
-        filename = result.filename;
-        blob = result.blob;
-        const {blob: new_blob, outputType} = await this.download_postprocess(blob, result.content_type ?? '', {
-          isImage: result.isImage,
-          isWebP: result.isWebP
-        });
-        blob = new_blob;
-        if (outputType === 'image/png') filename = result.filename_base + '.png';
-        else if (outputType === 'image/jpeg') filename = result.filename_base + '.jpeg';
-        else if (outputType === 'image/webp') filename = result.filename_base + '.webp';
-      } catch (error) {
-        console.error('[dy-dl]预下载异常', error);
-        return {
-          ok: false,
-          error_msg: '预下载异常'
-        };
-      }
-      if (blob && filename) {
-        try {
-          await this.download_blob(blob, filename);
-          return {
-            ok: true,
-            error_msg: ''
-          };
-        } catch (error) {
-          console.error('[dy-dl]下载blob失败', error);
-          return {
-            ok: false,
-            error_msg: '下载失败'
-          };
-        }
-      }
-      return {
-        ok: false,
-        error_msg: '下载失败'
-      };
-    }
     /**
      * 根据配置使用不同的下载器
      */
+    /**
+     * 推送到 Eagle（唯一保留的分发路径）
+     */
     async download_one_url(url, filename_input, options = {}) {
-      const {using_downloader, downloader_config} = Config.global.features;
-      const activeDownloader = options.downloaderOverride || using_downloader;
-      switch (activeDownloader) {
-        case 'eagle':
-          return this.eagle_push(url, filename_input, options);
-        case 'browser':
-          return this.download_using_browser(url, filename_input, options);
-        case 'idm':
-        case 'aria2':
-        case 'bc':
-        case 'abdm': {
-          let resolvedFilename = filename_input;
-          try {
-            const meta = await this.prepare_filename(url, filename_input, options);
-            resolvedFilename = meta.filename;
-          } catch (err) {
-            console.warn('[dy-dl] prepare_filename failed, using input filename', err);
-          }
-          const launcher = new DownloaderLauncher({
-            idmList: [
-              {
-                id: downloader_config.idm?.id || '1'
-              }
-            ],
-            aria2List: [
-              {
-                domain: downloader_config.aria2?.domain || 'http://localhost',
-                port: downloader_config.aria2?.port || '6800',
-                path: downloader_config.aria2?.path || '/jsonrpc',
-                token: downloader_config.aria2?.token ?? '',
-                dir: ''
-              }
-            ],
-            bitcometList: [
-              {
-                domain: downloader_config.bc?.domain || 'http://localhost',
-                port: downloader_config.bc?.port || '8080',
-                path: downloader_config.bc?.path || '/panel/task_add_httpftp_result',
-                authName: downloader_config.bc?.authName ?? '',
-                authPass: downloader_config.bc?.authPass ?? '',
-                dir: ''
-              }
-            ],
-            abdmList: [
-              {
-                domain: downloader_config.abdm?.domain || 'http://localhost',
-                port: downloader_config.abdm?.port || '15151',
-                dir: ''
-              }
-            ]
-          });
-          const ok = await launcher.invoke_download(url, activeDownloader, downloader_config[activeDownloader]?.dir, {
-            filename_input: resolvedFilename,
-            media: options.media,
-            mediaType: options.mediaType
-          });
-          return {
-            ok: !!ok,
-            error_msg: ''
-          };
-        }
-        default:
-          return {
-            ok: false,
-            error_msg: '未知下载器'
-          };
-      }
+      return this.eagle_push(url, filename_input, options);
     }
     /**
      * 推送到 Eagle
@@ -6774,7 +4016,7 @@ return (${body})`
           tags,
           folders,
           annotation,
-          headers: config.send_referer ? EagleClient.buildDownloadHeaders(preferredUrl) : void 0
+          headers: EagleClient.buildDownloadHeaders(preferredUrl)
         });
         if (options.strictOrder) {
           // 顺序优先：等这一件真的进了素材库再推下一件，否则 Eagle 的并发下载会让顺序错乱
@@ -6903,16 +4145,10 @@ return (${body})`
             skipped: !!r3.skipped
           };
       }
-      if (!options.silent) {
-        alert(error_msg && url_sources.length === 1 ? error_msg : '[dy-dl]所有尝试下载都失败，请刷新重试');
-      }
       return {
         ok: false,
         error_msg
       };
-    }
-    async download_file(source, filename_input = '', fallback_src = [], options = {}) {
-      return (await this.download_file_with_error(source, filename_input, fallback_src, options)).ok;
     }
   }
   function renderHtml(html) {
@@ -7331,11 +4567,11 @@ return (${body})`
         el.textContent = label;
       });
     }
-    /** 当前下载快捷键展示文本 */
+    /** 当前 Eagle 推送快捷键展示文本 */
     _shortcut_label() {
       const features = Config.global.features;
-      if (!features.enable_download_shortcut) return '已禁用';
-      return features.download_shortcut?.trim() || '未设置';
+      if (features.enable_eagle_shortcut === false) return '已禁用';
+      return features.eagle_shortcut?.trim() || '未设置';
     }
     /** 同步所有 feed 卡片的选择器状态 */
     _sync_feed_cards() {
@@ -7349,17 +4585,6 @@ return (${body})`
         mutation.addedNodes.forEach((node) => {
           if (node.nodeType !== Node.ELEMENT_NODE) return;
           const el = node;
-          if (el.classList.contains('semi-portal')) {
-            const tn = el.querySelector('.semi-tooltip-wrapper');
-            if (tn) {
-              setTimeout(() => this._handleTooltip(tn));
-              return;
-            }
-          }
-          if (el.parentElement === document.body && el.classList.length === 0) {
-            setTimeout(() => this._handleModal(el));
-            return;
-          }
           if (this._isPlayerControlNode(el)) {
             this._schedulePlayerControlSync();
             return;
@@ -7394,52 +4619,6 @@ return (${body})`
     _sync_player_controls() {
       document.body.querySelectorAll(PLAYER_RIGHT_GRID_SELECTOR).forEach((grid) => this._handleXgControl(grid));
     }
-    /** 处理模态框，注入图片下载按钮 */
-    _handleModal(modalNode) {
-      const close_icon = modalNode.querySelector('#svg_icon_ic_close');
-      const img = modalNode.querySelector('img');
-      const container = img?.closest(`div[style*="transform: scale(1)"] > div`) || img?.parentElement;
-      if (!close_icon || !img || !container) return;
-      if (container.querySelector('.dy-dl-modal-btn')) return;
-      const btn = document.createElement('div');
-      btn.textContent = '下载图片';
-      btn.className = 'LV01TNDE dy-dl-modal-btn';
-      btn.addEventListener('click', (e3) => {
-        e3.stopPropagation();
-        this.downloader.download_file(img.src, 'douyin_image');
-      });
-      Object.assign(btn.style, {
-        position: 'absolute',
-        bottom: '35px',
-        right: '35px',
-        color: '#fff',
-        backgroundColor: 'rgba(0,0,0,0.5)',
-        padding: '5px 10px',
-        borderRadius: '4px',
-        fontSize: '16px',
-        zIndex: '999999',
-        cursor: 'pointer'
-      });
-      container.appendChild(btn);
-    }
-    /** 处理 Tooltip，注入表情下载按钮 */
-    _handleTooltip(tooltipNode) {
-      const tc = tooltipNode.querySelector('.semi-tooltip-content');
-      if (!tc || !tc.textContent?.includes('添加到表情')) return;
-      const imgNode = DOMPatcher.findImage(tooltipNode);
-      if (!imgNode?.src) return;
-      const existing = tc.querySelector('.download-button');
-      if (existing) return;
-      const btn = document.createElement('div');
-      btn.textContent = '下载表情包';
-      btn.className = 'LV01TNDE download-button';
-      btn.style.cssText = 'cursor: pointer; padding-top: 4px;';
-      btn.addEventListener('click', (e3) => {
-        e3.stopPropagation();
-        this.downloader.download_file(imgNode.src, 'douyin_emoticon');
-      });
-      tc.appendChild(btn);
-    }
     /** 处理播放器控件，注入插件菜单 */
     _handleXgControl(controlNode) {
       // 默认不在播放页显示「插件」按钮与「已推送」徽标（设置里可开启）；
@@ -7467,6 +4646,8 @@ return (${body})`
         ? controlNode
         : controlNode.querySelector(PLAYER_RIGHT_GRID_SELECTOR);
       if (!rightGrid) return;
+      // 「已推送」标记与「插件」按钮解耦：每次同步都重算，切换作品也能刷新
+      this._renderPlayerPushedBadge(rightGrid);
       const rightGridChildren = Array.from(rightGrid.children);
       if (rightGridChildren.some((child) => child.matches('.dy-dl-video-btn'))) return;
       const isXgPlayer = rightGrid.matches('.xg-right-grid');
@@ -7489,55 +4670,16 @@ return (${body})`
           {
             label: '需求/反馈',
             callback: () =>
-              window.open('https://github.com/zhzLuke96/douyin-dl-user-js/issues', '_blank', 'noopener,noreferrer')
+              window.open('https://github.com/jiebukai/eagle-push/issues', '_blank', 'noopener,noreferrer')
           },
           {
             label: '设置',
             callback: () => this.mediaHandler.open_config_modal()
           },
           {
-            label: '媒体详情',
-            callback: () => this.mediaHandler.show_media_details()
-          },
-          {
-            label: '下载弹幕',
-            callback: () => {
-              if (!this.mediaHandler.player) {
-                alert('当前没有播放器实例');
-                return;
-              }
-              if (!this.mediaHandler.current_media) {
-                alert('当前没有媒体实例');
-                return;
-              }
-              const content = this.danmakuHandler.getDanmakuAssFileContent(this.mediaHandler.player);
-              if (content) {
-                const fn = this.mediaHandler._build_filename(this.mediaHandler.current_media);
-                this.downloader.download_blob(
-                  new Blob([content], {
-                    type: 'text/plain'
-                  }),
-                  fn + '.ass'
-                );
-              }
-            }
-          },
-          {
-            label: '复制视频帧',
-            callback: () => this.videoHandler.copy_current_frame()
-          },
-          {
-            label: '下载视频帧',
-            callback: () => this.videoHandler.download_current_frame()
-          },
-          {
             label: '存到 Eagle',
             callback: () => this.mediaHandler.push_current_to_eagle()
           },
-          {
-            label: '下载',
-            callback: () => this.mediaHandler.download_current_media()
-          }
         ],
         () => {},
         isXgPlayer ? 'xgplayer' : 'douyin'
@@ -7550,10 +4692,16 @@ return (${body})`
       if (qs && qs.parentNode) qs.parentNode.insertBefore(db, qs);
       else if (vc && vc.parentNode) vc.parentNode.insertBefore(db, vc);
       else rightGrid.appendChild(db);
-      // 「已推送」标记（M3）：跟随播放器控件同步，切换作品时会重算
+    }
+    /** 在播放器右侧控件里渲染/更新「已推送」标记（与「插件」按钮解耦，切换作品会重算） */
+    _renderPlayerPushedBadge(rightGrid) {
       try {
         const curMedia = this.mediaHandler && this.mediaHandler.current_media;
-        const curId = curMedia && curMedia.awemeId ? String(curMedia.awemeId) : '';
+        let curId = curMedia && curMedia.awemeId ? String(curMedia.awemeId) : '';
+        // current_media 可能滞后于页面切换：退回按地址栏里的作品 id（/video/<id> 或 ?modal_id=<id>）
+        if (!curId && typeof MediaHandler !== 'undefined' && typeof MediaHandler.urlAwemeId === 'function') {
+          curId = MediaHandler.urlAwemeId() || '';
+        }
         const curRec = curId ? PushHistory.get(curId) : null;
         let hint = rightGrid.querySelector('.dy-dl-video-pushed');
         if (curRec && readPushCfg().badge) {
@@ -7637,6 +4785,10 @@ return (${body})`
             n += 1;
           }
         });
+        // 推送成功后同步刷新详情页播放器上的「已推送」徽标
+        try {
+          this._schedulePlayerControlSync();
+        } catch (err) {}
         return n;
       } catch (err) {
         console.warn('[dy-dl] 刷新已推送标记失败', err);
@@ -7753,8 +4905,7 @@ return (${body})`
         return el;
       };
       const contentBadge = makeStatusBadge('dy-dl-feed-content-status');
-      const coverBadge = makeStatusBadge('dy-dl-feed-cover-status');
-      statusRow.append(contentBadge, coverBadge);
+      statusRow.append(contentBadge);
       const pushedBadge = makeStatusBadge('dy-dl-feed-pushed');
       pushedBadge.style.display = 'none';
       pushedBadge.style.background = '#1f6f3f';
@@ -7804,28 +4955,16 @@ return (${body})`
           console.warn('[dy-dl] 已推送标记渲染失败', err);
         }
         const contentRunning = status.running && status.runningType === 'content';
-        const coverRunning = status.running && status.runningType === 'cover';
         contentBadge.textContent = contentRunning
-          ? '内容下载中'
+          ? '推送中'
           : status.failed
-            ? '内容失败'
+            ? '推送失败'
             : status.contentDownloaded
-              ? '内容已下载'
-              : '内容未下载';
+              ? '已推送'
+              : '待推送';
         applyFeedStatusStyle(
           contentBadge,
           contentRunning ? 'running' : status.failed ? 'failed' : status.contentDownloaded ? 'downloaded' : 'pending'
-        );
-        coverBadge.textContent = coverRunning
-          ? '封面下载中'
-          : status.coverFailed
-            ? '封面失败'
-            : status.coverDownloaded
-              ? '封面已下载'
-              : '封面未下载';
-        applyFeedStatusStyle(
-          coverBadge,
-          coverRunning ? 'running' : status.coverFailed ? 'failed' : status.coverDownloaded ? 'downloaded' : 'pending'
         );
         const media2 = this.profilePageHandler.dataService.feedMediaCache.get(awemeId);
         const lines = media2 ? getFeedMetaLines(media2) : [];
@@ -8653,7 +5792,7 @@ return (${body})`
     }
     return result;
   };
-  // ─── src/handlers/douyin/MediaHandler.ts · 作品操作（推送 / 下载） ──
+  // ─── src/handlers/douyin/MediaHandler.ts · 作品操作（推送） ──
   class MediaHandler {
     constructor(downloader2) {
       this.player = null;
@@ -8662,7 +5801,6 @@ return (${body})`
       this.downloading = false;
       this._mediaWatchBound = false;
       this.downloader = downloader2;
-      this.download_current_media = this._lock_download(this._download_current_media_logic.bind(this));
     }
     /** 详情页地址里的作品 id（滚动切换作品时抖音会同步改地址；主页弹层是 ?modal_id=） */
     static urlAwemeId() {
@@ -8716,6 +5854,12 @@ return (${body})`
           timer = 0;
           const media = this._read_live_media();
           if (media) this.current_media = media;
+          // 作品切换后立刻重算播放器上的「已推送」徽标（current_media 此时才更新到位）
+          try {
+            if (typeof domPatcher !== 'undefined' && domPatcher && typeof domPatcher._schedulePlayerControlSync === 'function') {
+              domPatcher._schedulePlayerControlSync();
+            }
+          } catch (err) {}
         }, 150);
       };
       try {
@@ -8823,21 +5967,6 @@ return (${body})`
         this.downloading = false;
       };
     }
-    _lock_download(fn) {
-      return async (...args) => {
-        if (this.downloading) {
-          alert('[dy-dl]正在下载中...请稍等或刷新页面');
-          return;
-        }
-        const release = this._flag_start_download();
-        try {
-          await fn(...args);
-        } finally {
-          await new Promise((r3) => setTimeout(r3, 300));
-          release();
-        }
-      };
-    }
     /**
      * 从 video 对象上取得所有 url，支持分辨率策略 + 编码偏好
      * 先按 codec 筛选，再按分辨率模式筛选
@@ -8928,14 +6057,13 @@ return (${body})`
         toast = null,
         toastPrefix = '',
         alertOnFail = true,
-        addHistory = true,
         downloaderOverride = ''
       } = options;
       const isEaglePush = downloaderOverride === 'eagle';
       // 一次 _download_media_logic 调用 = 一次推送动作（图集有 N 个媒体也只算一次）
       if (!options._dyBatchId)
         options._dyBatchId = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-      const actionWord = isEaglePush ? '推送' : '下载';
+      const actionWord = '推送';
       if (!media) {
         if (alertOnFail) alert('[dy-dl]无当前媒体信息');
         return {
@@ -9058,21 +6186,17 @@ return (${body})`
             failed: failedCount,
             error: lastError2
           });
-        } else {
-          toastUpdate('图集' + actionWord + '完成');
         }
         if (downloadedCount === 0 && skippedCount === 0 && images.length > 0) {
-          if (alertOnFail && !isEaglePush) alert('[dy-dl]图集下载失败');
           return {
             ok: false,
             reason: 'no_valid_media',
-            message: lastError2 || '图集下载失败',
+            message: lastError2 || '图集推送失败',
             saved: 0,
             skipped: 0,
             failed: failedCount
           };
         }
-        if (downloadedCount && addHistory) DownloadHistory.add(media);
         return {
           ok: downloadedCount > 0 || skippedCount > 0,
           saved: downloadedCount,
@@ -9080,7 +6204,7 @@ return (${body})`
           failed: failedCount
         };
       }
-      toastUpdate(isEaglePush ? '正在推送到 Eagle...' : '正在下载...');
+      toastUpdate('正在推送到 Eagle...');
       const video_urls = this._get_video_urls(video);
       let lastError;
       if (video_urls.length > 0) {
@@ -9091,16 +6215,13 @@ return (${body})`
           downloaderOverride,
           strictOrder: options.strictOrder === true
         });
-        if (dl.ok && addHistory) DownloadHistory.add(media);
         if (dl.ok) {
           if (isEaglePush) {
             toastPushSummary({
               saved: dl.skipped ? 0 : 1,
               skipped: dl.skipped ? 1 : 0,
               failed: 0
-            });
-          } else {
-            toastUpdate(actionWord + '完成');
+          });
           }
           return {
             ok: true,
@@ -9120,59 +6241,14 @@ return (${body})`
           failed: 1,
           error: lastError
         });
-      if (alertOnFail && !isEaglePush) alert('[dy-dl]无法下载当前媒体');
       return {
         ok: false,
         reason: 'no_valid_media',
-        message: lastError || '无法下载当前媒体',
+        message: lastError || '无法推送当前媒体',
         saved: 0,
         skipped: 0,
         failed: 1
       };
-    }
-    async _download_cover_logic(media, options = {}) {
-      const {alertOnFail = true, downloaderOverride = ''} = options;
-      if (!media) {
-        if (alertOnFail) alert('[dy-dl]无当前媒体信息');
-        return {
-          ok: false,
-          reason: 'missing_media'
-        };
-      }
-      const coverUrl = getBestCoverUrl(media);
-      if (!coverUrl)
-        return {
-          ok: false,
-          reason: 'no_cover',
-          message: '未找到封面地址'
-        };
-      const dl = await this.downloader.download_file_with_error(coverUrl, 'thumb_' + this._build_filename(media), [], {
-        silent: !alertOnFail,
-        media,
-        mediaType: 'image',
-        downloaderOverride
-      });
-      if (!dl.ok)
-        return {
-          ok: false,
-          reason: 'cover_download_failed',
-          message: dl.error_msg || '封面下载失败'
-        };
-      return {
-        ok: true
-      };
-    }
-    async _download_current_media_logic() {
-      const { media, stale } = await this.resolve_current_media();
-      if (stale) {
-        alert('[dy-dl] 作品还在切换，请等 1 秒再试');
-        return;
-      }
-      return this._download_media_logic(media, {
-        toastTarget: document.querySelector('.dy-dl-video-btn'),
-        alertOnFail: true,
-        addHistory: true
-      });
     }
     /**
      * 把当前作品直接推送到 Eagle（不改变全局下载器设置）
@@ -9198,51 +6274,8 @@ return (${body})`
       return this._download_media_logic(media, {
         toastTarget: document.querySelector('.dy-dl-video-btn'),
         alertOnFail: true,
-        addHistory: false,
         downloaderOverride: 'eagle'
       });
-    }
-    // 下载封面
-    async download_thumb() {
-      if (!this.current_media) {
-        alert('[dy-dl] 无当前媒体信息');
-        return;
-      }
-      const bestThumb = getBestCoverUrl(this.current_media);
-      if (!bestThumb) {
-        alert('[dy-dl] 未找到任何可用的封面图');
-        return;
-      }
-      this.downloader.download_file(bestThumb, 'thumb_' + this._build_filename(this.current_media), [], {
-        media: this.current_media,
-        mediaType: 'image'
-      });
-    }
-    // 显示媒体详情
-    async show_media_details() {
-      if (!this.current_media) {
-        alert('[dy-dl]无当前媒体信息');
-        return;
-      }
-      const modal = new Modal((_root, overlay) => {
-        overlay.style.zIndex = '999999';
-        if (document.fullscreenElement) document.fullscreenElement.appendChild(overlay);
-      });
-      modal.root.style.cssText =
-        'width:800px;max-width:90vw;background:transparent;box-shadow:none;border-radius:8px;overflow:hidden';
-      const filenameBase = this._build_filename(this.current_media);
-      try {
-        render(
-          jsx(MediaDetailModalApp, {
-            media: this.current_media,
-            filenameBase
-          }),
-          modal.root
-        );
-      } catch (err) {
-        console.error('[dy-dl] 媒体详情组件加载失败', err);
-        modal.root.textContent = '组件加载失败，请刷新重试';
-      }
     }
     async open_config_modal() {
       const modal = new Modal((_root, overlay) => {
@@ -9267,180 +6300,6 @@ return (${body})`
     init() {
       this._watch_media_switch();
       this._start_detect_player_change();
-    }
-  }
-  // ─── src/handlers/douyin/VideoHandler.ts · 视频页 ──────────────────
-  class VideoHandler {
-    constructor() {
-      this._frameBlob = null;
-    }
-    /** 获取当前可见的视频元素 */
-    getVideoElement() {
-      return readPlayerVideoElement(getDouyinPlayer());
-    }
-    /** 截取当前视频帧，返回 Blob 和 DataURL */
-    getCurrentFrame() {
-      const video = this.getVideoElement();
-      if (!video) return null;
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(video, 0, 0);
-      const url = canvas.toDataURL('image/png');
-      canvas.toBlob((blob) => {
-        if (blob) this._frameBlob = blob;
-      });
-      return {
-        blob: this._frameBlob,
-        url
-      };
-    }
-    /** 复制当前视频帧到剪贴板 */
-    async copy_current_frame() {
-      const video = this.getVideoElement();
-      if (!video) {
-        alert('未找到视频元素');
-        return;
-      }
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(video, 0, 0);
-        const blob = await new Promise((r3) => canvas.toBlob((b) => r3(b), 'image/png'));
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            'image/png': blob
-          })
-        ]);
-      } catch (err) {
-        const canvas = document.createElement('canvas');
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(video, 0, 0);
-        const url = canvas.toDataURL('image/png');
-        const img = new Image();
-        img.src = url;
-        document.body.appendChild(img);
-        Object.assign(img.style, {
-          position: 'fixed',
-          top: '50%',
-          left: '50%',
-          transform: 'translate(-50%,-50%)',
-          zIndex: 999999,
-          maxWidth: '90vw',
-          maxHeight: '90vh'
-        });
-        img.onclick = () => img.remove();
-        console.error('复制帧失败(已显示图像):', err);
-      }
-    }
-    /** 下载当前视频帧 */
-    async download_current_frame() {
-      const video = this.getVideoElement();
-      if (!video) {
-        alert('未找到视频元素');
-        return;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(video, 0, 0);
-      const blob = await new Promise((r3) => canvas.toBlob((b) => r3(b), 'image/png'));
-      const link = document.createElement('a');
-      link.download = normalizeFilename('frame_' + Date.now() + '.png');
-      link.href = URL.createObjectURL(blob);
-      link.click();
-      URL.revokeObjectURL(link.href);
-    }
-  }
-  // ─── src/handlers/douyin/DanmakuHandler.ts · 弹幕转 ASS ───────────
-  class DanmakuHandler {
-    /** 获取弹幕列表 */
-    getDanmakuList(player) {
-      return player?.danmaku?.main?.data || [];
-    }
-    /** 获取视频宽高 */
-    getMediaSize(player) {
-      const legacy = {
-        width: player?.sizeInfo?.width,
-        height: player?.sizeInfo?.height
-      };
-      if (legacy.width && legacy.height)
-        return {
-          width: legacy.width,
-          height: legacy.height
-        };
-      const size = readPlayerVideoSize(player);
-      if (size) return size;
-      return {
-        width: 1920,
-        height: 1080
-      };
-    }
-    /** 毫秒转 ASS 时间格式 */
-    msToAssTime(ms) {
-      const totalSec = ms / 1e3;
-      const h3 = Math.floor(totalSec / 3600);
-      const m3 = Math.floor((totalSec % 3600) / 60);
-      const s5 = totalSec % 60;
-      return `${h3}:${String(m3).padStart(2, '0')}:${s5.toFixed(2).padStart(5, '0')}`.replace(/^0:/, '');
-    }
-    /** 十六进制颜色转 ASS 颜色格式 */
-    hexToAssColor(hex) {
-      if (!hex || hex === 'transparent') return '&H00FFFFFF';
-      const c4 = hex.replace('#', '');
-      if (c4.length === 6) return '&H00' + c4.slice(4, 6) + c4.slice(2, 4) + c4.slice(0, 2);
-      return '&H00FFFFFF';
-    }
-    /**
-     * 将弹幕数据转换为 ASS 文件内容
-     */
-    convertDanmakuToAss(list, options = {}) {
-      const {title = '', playResX = 1920, playResY = 1080} = options;
-      const header = `[Script Info]
-ScriptType: v4.00+
-PlayResX: ${playResX}
-PlayResY: ${playResY}
-Title: ${title}
-Collisions: Normal
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,0
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
-      const events = list
-        .map((d3) => {
-          const time = d3.time ?? 0;
-          const content = d3.content ?? '';
-          const start = this.msToAssTime(time);
-          const end = this.msToAssTime(time + 3e3);
-          return `Dialogue: 0,${start},${end},Default,,0,0,0,,${content}`;
-        })
-        .join('\n');
-      return header + '\n' + events;
-    }
-    /**
-     * 获取弹幕 ASS 文件内容
-     */
-    getDanmakuAssFileContent(player) {
-      const list = this.getDanmakuList(player);
-      if (!list || list.length === 0) {
-        alert(isNewPlayer(player) ? '[dy-dl]新版播放器弹幕功能正在适配中' : '当前视频弹幕为空，或者未加载完成');
-        return;
-      }
-      const size = this.getMediaSize(player);
-      return this.convertDanmakuToAss(list, {
-        title: 'download from https://github.com/zhzLuke96/douyin-dl-user-js',
-        playResX: size.width,
-        playResY: size.height
-      });
     }
   }
   // ─── src/ui/modals/ProfileJobModal.tsx · 批量任务弹窗 ──────────────
@@ -9939,45 +6798,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
   };
   var FAILURE_REASON_LABELS = {
     missing_media: '缺少媒体信息',
-    no_valid_media: '未找到可下载的媒体资源',
+    no_valid_media: '未找到可推送的媒体资源',
     no_cover: '未找到封面地址',
-    cover_download_failed: '封面下载失败',
-    download_failed: '下载失败',
+    push_failed: '推送失败',
     cache_miss: '缓存中未找到作品',
-    unexpected_error: '下载任务异常'
-  };
-  var LazyCover = ({src}) => {
-    const ref = A2(null);
-    const [visible, setVisible] = useState(false);
-    useEffect(() => {
-      const el = ref.current;
-      if (!el) return;
-      if (!('IntersectionObserver' in window)) {
-        setVisible(true);
-        return;
-      }
-      const observer = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((entry) => entry.isIntersecting)) {
-            setVisible(true);
-            observer.disconnect();
-          }
-        },
-        {
-          rootMargin: '200px 0px'
-        }
-      );
-      observer.observe(el);
-      return () => observer.disconnect();
-    }, []);
-    return jsx('img', {
-      ref,
-      src: visible ? src : void 0,
-      className: profileJobStyles.cover + (visible ? '' : ' ' + profileJobStyles.coverHidden),
-      loading: 'lazy',
-      decoding: 'async',
-      alt: ''
-    });
+    unexpected_error: '推送任务异常'
   };
   var ProfileJobModalApp = ({downloadManager, onClose}) => {
     const [snap, setSnap] = useState(() => downloadManager.getSnapshot());
@@ -10000,7 +6825,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     };
     const arrowClass = (field) =>
       profileJobStyles.thArrow + (sortMode.startsWith(field) ? ' ' + profileJobStyles.thArrowActive : '');
-    const [concurrency, setConcurrency] = useState(1);
+    const concurrency = 1;
     const logRef = A2(null);
     const buildMediaList = q2(() => {
       const knownIds = downloadManager.jobState?.knownIds || [];
@@ -10010,8 +6835,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
           if (!media) return null;
           const downloaded = downloadManager.jobState?.downloadedIds?.includes(id) || false;
           const failed = downloadManager.jobState?.failedItems?.[id];
-          const coverDownloaded = downloadManager.jobState?.coverDownloadedIds?.includes(id) || false;
-          const coverFailed = downloadManager.jobState?.coverFailedItems?.[id];
           const bitRateList = media.video?.bitRateList || [];
           const maxSize = bitRateList.reduce(
             (max, item) => Math.max(max, item.dataSize || 0),
@@ -10023,8 +6846,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
             media,
             downloaded,
             failed,
-            coverDownloaded,
-            coverFailed,
             selected: downloadManager.selectedIds.has(id),
             type: media.images && media.images.length > 0 ? 'album' : 'video',
             sortTime: media.createTime || 0,
@@ -10065,8 +6886,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       if (typeFilter !== 'all') list = list.filter((item) => item.type === typeFilter);
       if (statusFilter === 'downloaded') list = list.filter((item) => item.downloaded);
       else if (statusFilter === 'not_downloaded') list = list.filter((item) => !item.downloaded);
-      else if (statusFilter === 'cover_downloaded') list = list.filter((item) => item.coverDownloaded);
-      else if (statusFilter === 'cover_not_downloaded') list = list.filter((item) => !item.coverDownloaded);
       if (searchText.trim()) {
         const q3 = searchText.toLowerCase().trim();
         list = list.filter((item) => {
@@ -10096,15 +6915,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     const handleSelectRow = (awemeId, checked) => {
       downloadManager.markSelect(awemeId, checked);
     };
-    const startJob = async (downloadType2 = 'content', runConcurrency = concurrency) => {
+    const startJob = async () => {
       try {
-        await downloadManager.startJob(downloadType2, runConcurrency);
+        await downloadManager.startJob('content', 1);
       } catch (err) {
         alert(err.message || err);
       }
-    };
-    const updateConcurrency = (value) => {
-      setConcurrency(clampConcurrency(value));
     };
     const resumeJob = async () => {
       try {
@@ -10115,19 +6931,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     };
     const isJobView =
       snap.jobRunning || snap.jobStatus === 'running' || snap.jobStatus === 'paused' || snap.jobStatus === 'completed';
-    const downloadType = snap.downloadType;
     const progressCount = Object.values(snap.itemStatuses || {}).filter((status) => status === 'success').length;
     const progressTotal = Math.max(snap.counts.selected, 1);
     const failedSections = [
       {
-        title: '内容失败详情',
+        title: '推送失败详情',
         count: snap.counts.failed,
         items: downloadManager.jobState?.failedItems
-      },
-      {
-        title: '封面失败详情',
-        count: snap.counts.coverFailed,
-        items: downloadManager.jobState?.coverFailedItems
       }
     ].filter((section) => section.count > 0);
     const logStatusClass = (status) => {
@@ -10137,7 +6947,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       return profileJobStyles.logStatusInfo;
     };
     const logStatusLabel = (status) => {
-      if (status === 'running') return '下载中';
+      if (status === 'running') return '推送中';
       if (status === 'success') return '成功';
       if (status === 'failed') return '失败';
       return '信息';
@@ -10154,7 +6964,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
             children: [
               jsx('h3', {
                 className: profileJobStyles.title,
-                children: ['批量下载 - ', snap.profileName]
+                children: ['批量推送 - ', snap.profileName]
               }),
               jsx('div', {
                 className: profileJobStyles.statusText,
@@ -10183,7 +6993,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
               jsx('button', {
                 className: profileJobStyles.tab + (activeTab === 'failed' ? ' ' + profileJobStyles.tabActive : ''),
                 onClick: () => setActiveTab('failed'),
-                children: ['失败详情 (', snap.counts.failed + snap.counts.coverFailed, ')']
+                children: ['失败详情 (', snap.counts.failed, ')']
               })
             ]
           }),
@@ -10197,16 +7007,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                         children: ['已发现: ', snap.counts.known]
                       }),
                       jsx('span', {
-                        children: ['内容已下载: ', snap.counts.downloaded]
+                        children: ['已推送: ', snap.counts.downloaded]
                       }),
                       jsx('span', {
-                        children: ['内容失败: ', snap.counts.failed]
-                      }),
-                      jsx('span', {
-                        children: ['封面已下载: ', snap.counts.coverDownloaded]
-                      }),
-                      jsx('span', {
-                        children: ['封面失败: ', snap.counts.coverFailed]
+                        children: ['推送失败: ', snap.counts.failed]
                       }),
                       jsx('span', {
                         children: ['已选: ', snap.counts.selected]
@@ -10243,13 +7047,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                                     checked: isFilteredAllSelected,
                                     onChange: (e3) => handleSelectAll(e3.target.checked)
                                   })
-                                }),
-                                jsx('th', {
-                                  className: profileJobStyles.th,
-                                  style: {
-                                    width: '60px'
-                                  },
-                                  children: '封面'
                                 }),
                                 jsx('th', {
                                   className: profileJobStyles.th,
@@ -10296,20 +7093,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                                       }),
                                       jsx('option', {
                                         value: 'downloaded',
-                                        children: '内容已下载'
+                                        children: '已推送'
                                       }),
                                       jsx('option', {
                                         value: 'not_downloaded',
-                                        children: '内容未下载'
+                                        children: '未推送'
                                       }),
-                                      jsx('option', {
-                                        value: 'cover_downloaded',
-                                        children: '封面已下载'
-                                      }),
-                                      jsx('option', {
-                                        value: 'cover_not_downloaded',
-                                        children: '封面未下载'
-                                      })
                                     ]
                                   })
                                 }),
@@ -10387,7 +7176,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                           jsx('tbody', {
                             children: filteredList.map((item) => {
                               const media = item.media;
-                              const coverUrl = getBestCoverUrl(media) || '';
                               const desc = media.desc || '(无描述)';
                               const createDate = media.createTime
                                 ? new Date(media.createTime * 1e3).toLocaleDateString()
@@ -10397,22 +7185,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                               const imageCountText = item.type === 'album' ? `${item.sortImages}张` : '-';
                               const typeLabel = item.type === 'album' ? '图集' : '视频';
                               let contentStatusCls = profileJobStyles.statusPending;
-                              let contentStatusText = '内容 待下载';
+                              let contentStatusText = '待推送';
                               if (item.downloaded) {
                                 contentStatusCls = profileJobStyles.statusDownloaded;
-                                contentStatusText = '内容 已下载';
+                                contentStatusText = '已推送';
                               } else if (item.failed) {
                                 contentStatusCls = profileJobStyles.statusFailed;
-                                contentStatusText = '内容 失败(' + item.failed.count + ')';
-                              }
-                              let coverStatusCls = profileJobStyles.statusPending;
-                              let coverStatusText = '封面 待下载';
-                              if (item.coverDownloaded) {
-                                coverStatusCls = profileJobStyles.statusDownloaded;
-                                coverStatusText = '封面 已下载';
-                              } else if (item.coverFailed) {
-                                coverStatusCls = profileJobStyles.statusFailed;
-                                coverStatusText = '封面 失败(' + item.coverFailed.count + ')';
+                                contentStatusText = '推送失败(' + item.failed.count + ')';
                               }
                               return jsx(
                                 'tr',
@@ -10426,14 +7205,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                                         checked: item.selected,
                                         onChange: (e3) => handleSelectRow(item.awemeId, e3.target.checked)
                                       })
-                                    }),
-                                    jsx('td', {
-                                      className: profileJobStyles.td,
-                                      children:
-                                        coverUrl &&
-                                        jsx(LazyCover, {
-                                          src: coverUrl
-                                        })
                                     }),
                                     jsx('td', {
                                       className: profileJobStyles.td,
@@ -10465,10 +7236,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                                             className: profileJobStyles.statusBadge + ' ' + contentStatusCls,
                                             children: contentStatusText
                                           }),
-                                          jsx('span', {
-                                            className: profileJobStyles.statusBadge + ' ' + coverStatusCls,
-                                            children: coverStatusText
-                                          })
                                         ]
                                       })
                                     }),
@@ -10507,7 +7274,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                   jsx('div', {
                     className: profileJobStyles.footer,
                     children:
-                      '提示：勾选作品后点击“开始下载”下载内容，点击“下载封面”下载封面。使用类型筛选快速定位内容。'
+                      '提示：勾选作品后点击「开始推送」，脚本会按选中顺序逐个推送到 Eagle。使用类型/状态筛选快速定位内容。'
                   }),
                   jsx('div', {
                     className: profileJobStyles.actionBar,
@@ -10518,37 +7285,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                         disabled: filteredList.length === 0,
                         children: isFilteredAllSelected ? '取消全选' : '全选'
                       }),
-                      jsx('select', {
-                        className: profileJobStyles.typeFilterSelect,
-                        value: concurrency,
-                        onChange: (e3) => updateConcurrency(Number(e3.target.value)),
-                        children: [1, 2, 3, 4, 5].map((n2) =>
-                          jsx(
-                            'option',
-                            {
-                              value: n2,
-                              children: ['并发 ', n2]
-                            },
-                            n2
-                          )
-                        )
-                      }),
                       jsx('button', {
                         className: profileJobStyles.btnPrimary,
-                        onClick: () => startJob('content', concurrency),
+                        onClick: () => startJob(),
                         disabled: snap.counts.selected === 0,
-                        children: '开始下载'
-                      }),
-                      jsx('button', {
-                        className: profileJobStyles.btn,
-                        onClick: () => startJob('cover', concurrency),
-                        disabled: snap.counts.selected === 0,
-                        children: '下载封面'
+                        children: '开始推送'
                       }),
                       jsx('button', {
                         className: profileJobStyles.btn,
                         onClick: () => {
-                          if (confirm('确定重置当前作者的下载记录吗？这将清除已下载和失败记录。'))
+                          if (confirm('确定重置当前作者的推送记录吗？这将清除已推送和失败记录。'))
                             downloadManager.resetState();
                         },
                         children: '重置'
@@ -10576,22 +7322,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                         className: profileJobStyles.jobSummary,
                         children: [
                           jsx('span', {
-                            children: ['下载类型: ', downloadType === 'cover' ? '封面' : '内容']
-                          }),
-                          jsx('span', {
-                            children: ['并发: ', snap.concurrency || concurrency]
-                          }),
-                          jsx('span', {
                             children: ['已选: ', snap.counts.selected]
                           }),
                           jsx('span', {
                             children: ['成功: ', progressCount]
                           }),
                           jsx('span', {
-                            children: [
-                              '失败: ',
-                              downloadType === 'cover' ? snap.counts.coverFailed : snap.counts.failed
-                            ]
+                            children: ['失败: ', snap.counts.failed]
                           })
                         ]
                       }),
@@ -10602,7 +7339,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                             className: profileJobStyles.progressLabel,
                             children: [
                               jsx('span', {
-                                children: '下载进度'
+                                children: '推送进度'
                               }),
                               jsx('span', {
                                 children: [progressCount, '/', progressTotal]
@@ -10642,7 +7379,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                           jsx('div', {
                             className: profileJobStyles.progressLabel,
                             children: jsx('span', {
-                              children: '黑=等待 黄=下载中 绿=成功 红=失败'
+                              children: '黑=等待 黄=推送中 绿=成功 红=失败'
                             })
                           })
                         ]
@@ -10670,7 +7407,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                                         }),
                                         jsx('span', {
                                           className: profileJobStyles.logType,
-                                          children: log.type === 'cover' ? '封面' : '内容'
+                                          children: '推送'
                                         }),
                                         jsx('span', {
                                           className: profileJobStyles.logDesc,
@@ -10737,7 +7474,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                       }),
                       jsx('div', {
                         className: profileJobStyles.footer,
-                        children: '关闭弹窗不会中断后台下载；结束后可回到选择阶段。'
+                        children: '关闭弹窗不会中断后台推送；结束后可回到选择阶段。'
                       })
                     ]
                   })
@@ -11298,7 +8035,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     const [exp, setExp] = useState(readPanelOpen);
     const [snap, setSnap] = useState(() => downloadManager.getSnapshot());
     const [showJob, setShowJob] = useState(false);
-    const [concurrency, setConcurrency] = useState(snap.concurrency || 1);
     useEffect(() => {
       const off = downloadManager.on('stateChanged', () => setSnap(downloadManager.getSnapshot()));
       const off2 = downloadManager.on('countsUpdated', () => setSnap(downloadManager.getSnapshot()));
@@ -11307,9 +8043,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         off2();
       };
     }, []);
-    useEffect(() => {
-      setConcurrency(snap.concurrency || 1);
-    }, [snap.concurrency]);
     // ── 主页筛选 chips：条件变化重渲染、全量重算后刷新「可见/隐藏」计数 ──
     const [feedFilterState, setFeedFilterState] = useState({ ...feedFilter.state });
     const [filterStat, setFilterStat] = useState({ visible: 0, hidden: 0 });
@@ -11324,18 +8057,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     // ── Eagle 推送目标：点按钮开弹层选择，选择后写入配置并持久化 ──
     const eagleCfg = () => (Config.global.features.downloader_config || {}).eagle || {};
     const [, setEagleTick] = useState(0);
-    // 「存当前作品到 Eagle」按钮的进行中状态：点击后立刻变成「推送中...」并禁用，避免重复点击
-    const [eaglePushing, setEaglePushing] = useState(false);
-    const pushCurrentToEagle = async () => {
-      if (eaglePushing) return;
-      setEaglePushing(true);
-      try {
-        await downloadManager.mediaHandler.push_current_to_eagle();
-      } finally {
-        // 留一点点时间让「推送中...」可见，再恢复按钮
-        setTimeout(() => setEaglePushing(false), 600);
-      }
-    };
     const patchEagle = (patch) => {
       const features = Config.global.features;
       const nextConfig = {
@@ -11354,13 +8075,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       y: Math.max(8, window.innerHeight - 132)
     });
     if (!dataService.isProfilePage()) return null;
-    const progressType = snap.downloadType;
     const progressCount = Object.values(snap.itemStatuses || {}).filter((status) => status === 'success').length;
     const progressTotal = Math.max(snap.counts.selected, 1);
     const progressPercent = Math.min(100, Math.round((progressCount / progressTotal) * 100));
-    const startJob = async (downloadType = 'content', downloaderOverride = '') => {
+    const startJob = async (downloaderOverride = 'eagle') => {
       try {
-        await downloadManager.startJob(downloadType, concurrency, downloaderOverride);
+        await downloadManager.startJob('content', 1, downloaderOverride);
       } catch (err) {
         alert(err.message || err);
       }
@@ -11478,13 +8198,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                       })
                     ]
                   }),
-                  jsx('button', {
-                    className: floatingPanelEagleStyles.quickBtn,
-                    onClick: pushCurrentToEagle,
-                    disabled: eaglePushing,
-                    title: eaglePushing ? '正在推送到 Eagle...' : '把当前播放的作品（视频或整套图集）推送到 Eagle',
-                    children: eaglePushing ? '⏳ 推送中...' : '存当前作品到 Eagle'
-                  })
                 ]
               }),
               jsx('div', {
@@ -11510,13 +8223,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                     children: ['已选 ', snap.counts.selected]
                   }),
                   jsx('span', {
-                    children: ['内容 ', snap.counts.downloaded]
+                    children: ['已推送 ', snap.counts.downloaded]
                   }),
                   jsx('span', {
-                    children: ['封面 ', snap.counts.coverDownloaded]
-                  }),
-                  jsx('span', {
-                    children: ['失败 ', snap.counts.failed + snap.counts.coverFailed]
+                    children: ['失败 ', snap.counts.failed]
                   }),
                   feedFilter.isActive() &&
                     jsx('span', {
@@ -11618,7 +8328,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                     className: floatingPanelStyles.progressHeader,
                     children: [
                       jsx('span', {
-                        children: progressType === 'cover' ? '封面进度' : '内容进度'
+                        children: '推送进度'
                       }),
                       jsx('span', {
                         children: [progressCount, '/', progressTotal]
@@ -11639,22 +8349,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
               jsx('div', {
                 className: floatingPanelStyles.btnGroup,
                 children: [
-                  jsx('select', {
-                    className: floatingPanelStyles.select,
-                    value: concurrency,
-                    disabled: snap.jobRunning,
-                    onChange: (e3) => setConcurrency(Number(e3.target.value)),
-                    children: [1, 2, 3, 4, 5].map((n2) =>
-                      jsx(
-                        'option',
-                        {
-                          value: n2,
-                          children: ['并发 ', n2]
-                        },
-                        n2
-                      )
-                    )
-                  }),
                   jsx('button', {
                     className: floatingPanelStyles.btn,
                     onClick: () => {
@@ -11703,21 +8397,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
                         children: [
                           jsx('button', {
                             className: floatingPanelStyles.btnPrimary,
-                            onClick: () => startJob('content'),
+                            onClick: () => startJob('eagle'),
                             disabled: snap.counts.selected === 0,
-                            children: '开始下载'
-                          }),
-                          jsx('button', {
-                            className: floatingPanelStyles.btn,
-                            onClick: () => startJob('content', 'eagle'),
-                            disabled: snap.counts.selected === 0,
-                            children: '存 Eagle'
-                          }),
-                          jsx('button', {
-                            className: floatingPanelStyles.btn,
-                            onClick: () => startJob('cover'),
-                            disabled: snap.counts.selected === 0,
-                            children: '下载封面'
+                            children: '开始推送'
                           })
                         ]
                       })
@@ -12555,7 +9237,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     selection: {
       count: () => profilePageHandler.downloadManager.selectedIds.size,
       ids: () => Array.from(profilePageHandler.downloadManager.selectedIds),
-      /** 批量任务实际执行的顺序（推送 / 下载都按它） */
+      /** 批量任务实际执行的顺序（推送按它） */
       order: () => profilePageHandler.downloadManager.selectionOrder(),
       set: (ids) => profilePageHandler.downloadManager.setSelection(ids),
       add: (ids) => profilePageHandler.downloadManager.markSelectMany(ids, true),
@@ -12610,6 +9292,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       // 这里补一次全量重算（domPatcher 在 index 区创建，可能还没建好，故用可选链）
       try {
         domPatcher?.applyFeedFilter?.();
+        // 详情页播放器上的「已推送」徽标也补刷一次（此前记录层可能未就绪，徽标缺失）
+        domPatcher?._schedulePlayerControlSync?.();
       } catch (err) {
         console.warn('[dy-dl] 推送记录就绪后重算筛选失败', err);
       }
@@ -12634,8 +9318,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         knownIds: [],
         downloadedIds: [],
         failedItems: {},
-        coverDownloadedIds: [],
-        coverFailedItems: {}
       };
     }
     static async load(profileKey, profile = {}) {
@@ -12658,7 +9340,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
           profileKey
         });
       } catch (error) {
-        console.error('[dy-dl]加载作者下载状态失败', error);
+        console.error('[dy-dl]加载作者推送状态失败', error);
         const legacy = this._read_legacy(profileKey);
         if (legacy) return this._normalize(legacy, profile, profileKey);
         return this.create_default({
@@ -12679,7 +9361,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         await transactionComplete(transaction);
         this._remove_legacy(profileKey);
       } catch (error) {
-        console.error('[dy-dl]保存作者下载状态到 IndexedDB 失败', error);
+        console.error('[dy-dl]保存作者推送状态到 IndexedDB 失败', error);
       }
       return nextState;
     }
@@ -12690,7 +9372,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         transaction.objectStore(STORE_NAME).delete(profileKey);
         await transactionComplete(transaction);
       } catch (error) {
-        console.error('[dy-dl]删除作者下载状态失败', error);
+        console.error('[dy-dl]删除作者推送状态失败', error);
       }
       this._remove_legacy(profileKey);
     }
@@ -12713,9 +9395,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         const store = writeTransaction.objectStore(STORE_NAME);
         for (const profileKey of toDelete) store.delete(profileKey);
         await transactionComplete(writeTransaction);
-        console.info(`[dy-dl]清理作者下载状态 ${toDelete.size} 条`);
+        console.info(`[dy-dl]清理作者推送状态 ${toDelete.size} 条`);
       } catch (error) {
-        console.error('[dy-dl]清理作者下载状态失败', error);
+        console.error('[dy-dl]清理作者推送状态失败', error);
       }
     }
     static async migrateLegacyStorage() {
@@ -12754,7 +9436,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         }
         for (const key of legacyKeys) localStorage.removeItem(key);
       } catch (error) {
-        console.error('[dy-dl]迁移旧作者下载状态失败', error);
+        console.error('[dy-dl]迁移旧作者推送状态失败', error);
       }
     }
     static _normalize(parsed, profile, profileKey) {
@@ -12772,9 +9454,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         knownIds: Array.isArray(source.knownIds) ? source.knownIds : [],
         downloadedIds: Array.isArray(source.downloadedIds) ? source.downloadedIds : [],
         failedItems: source.failedItems && typeof source.failedItems === 'object' ? source.failedItems : {},
-        coverDownloadedIds: Array.isArray(source.coverDownloadedIds) ? source.coverDownloadedIds : [],
-        coverFailedItems:
-          source.coverFailedItems && typeof source.coverFailedItems === 'object' ? source.coverFailedItems : {}
       };
     }
     static _read_legacy(profileKey) {
@@ -12783,7 +9462,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         if (!raw) return null;
         return JSON.parse(raw);
       } catch (error) {
-        console.error('[dy-dl]读取旧作者下载状态失败', error);
+        console.error('[dy-dl]读取旧作者推送状态失败', error);
         return null;
       }
     }
@@ -12804,7 +9483,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       }
     };
   }
-  // ─── src/core/download/ProfileDownloadManager.ts · 批量下载调度 ────
+  // ─── src/core/download/ProfileDownloadManager.ts · 批量推送调度 ────
   class ProfileDownloadManager extends Emitter {
     constructor({mediaHandler: mediaHandler2, dataService}) {
       super();
@@ -12836,7 +9515,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         .then(() => ProfileDownloadState.pruneOldStates())
         // 数据库被占用时不能让这个 promise 挂住/抛错：否则面板永远拿不到 jobState
         .catch((err) => {
-          console.warn('[dy-dl] 下载状态存储不可用（本次会话降级为内存状态）', err);
+          console.warn('[dy-dl] 推送状态存储不可用（本次会话降级为内存状态）', err);
         });
       this.mediaHandler = mediaHandler2;
       this.dataService = dataService;
@@ -12885,7 +9564,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
           return state;
         })
         .catch((error) => {
-          console.error('[dy-dl]加载作者下载状态失败', error);
+          console.error('[dy-dl]加载作者推送状态失败', error);
           if (this._loadProfileKey === loadProfileKey) this.jobState = ProfileDownloadState.create_default(context);
           return this.jobState;
         })
@@ -12982,43 +9661,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       });
       this.jobState.knownIds = Array.from(knownIds);
     }
-    markDownloaded(media, downloadType = 'content') {
+    markDownloaded(media) {
       if (!this.jobState || !media?.awemeId) return;
-      if (downloadType === 'cover') {
-        const downloadedIds = new Set(this.jobState.coverDownloadedIds || []);
-        downloadedIds.add(media.awemeId);
-        this.jobState.coverDownloadedIds = Array.from(downloadedIds);
-        if (this.jobState.coverFailedItems?.[media.awemeId]) delete this.jobState.coverFailedItems[media.awemeId];
-      } else {
-        const downloadedIds = new Set(this.jobState.downloadedIds || []);
-        downloadedIds.add(media.awemeId);
-        this.jobState.downloadedIds = Array.from(downloadedIds);
-        if (this.jobState.failedItems?.[media.awemeId]) delete this.jobState.failedItems[media.awemeId];
-      }
+      const downloadedIds = new Set(this.jobState.downloadedIds || []);
+      downloadedIds.add(media.awemeId);
+      this.jobState.downloadedIds = Array.from(downloadedIds);
+      if (this.jobState.failedItems?.[media.awemeId]) delete this.jobState.failedItems[media.awemeId];
     }
-    markFailed(media, reason = 'unknown', downloadType = 'content', message = reason) {
+    markFailed(media, reason = 'unknown', message = reason) {
       if (!this.jobState || !media?.awemeId) return;
-      if (downloadType === 'cover') {
-        const prev = this.jobState.coverFailedItems?.[media.awemeId] || {};
-        this.jobState.coverFailedItems = this.jobState.coverFailedItems || {};
-        this.jobState.coverFailedItems[media.awemeId] = {
-          count: Number(prev.count || 0) + 1,
-          reason,
-          message: message || reason,
-          updatedAt: Date.now(),
-          desc: media.desc || prev.desc || ''
-        };
-      } else {
-        const prev = this.jobState.failedItems?.[media.awemeId] || {};
-        this.jobState.failedItems = this.jobState.failedItems || {};
-        this.jobState.failedItems[media.awemeId] = {
-          count: Number(prev.count || 0) + 1,
-          reason,
-          message: message || reason,
-          updatedAt: Date.now(),
-          desc: media.desc || prev.desc || ''
-        };
-      }
+      const prev = this.jobState.failedItems?.[media.awemeId] || {};
+      this.jobState.failedItems = this.jobState.failedItems || {};
+      this.jobState.failedItems[media.awemeId] = {
+        count: Number(prev.count || 0) + 1,
+        reason,
+        message: message || reason,
+        updatedAt: Date.now(),
+        desc: media.desc || prev.desc || ''
+      };
     }
     markSelect(awemeId, selected) {
       const has = this.selectedIds.has(awemeId);
@@ -13103,11 +9763,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       return {
         selected: this.selectedIds.has(awemeId),
         contentDownloaded: this.jobState?.downloadedIds?.includes(awemeId) || false,
-        coverDownloaded: this.jobState?.coverDownloadedIds?.includes(awemeId) || false,
         failed: Boolean(this.jobState?.failedItems?.[awemeId]),
-        coverFailed: Boolean(this.jobState?.coverFailedItems?.[awemeId]),
         running,
-        runningType: running ? this.currentDownloadType : null
+        runningType: running ? 'content' : null
       };
     }
     getCounts() {
@@ -13115,8 +9773,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         known: this.jobState?.knownIds?.length || 0,
         downloaded: this.jobState?.downloadedIds?.length || 0,
         failed: Object.keys(this.jobState?.failedItems || {}).length,
-        coverDownloaded: this.jobState?.coverDownloadedIds?.length || 0,
-        coverFailed: Object.keys(this.jobState?.coverFailedItems || {}).length,
         selected: this.selectedIds.size,
         is_selected_all: this.isSelectAll()
       };
@@ -13129,12 +9785,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     _deriveItemStatuses() {
       const statuses = {};
       if (!this.jobState) return statuses;
-      const isCover = this.currentDownloadType === 'cover';
-      const downloadedSet = new Set(
-        isCover ? this.jobState.coverDownloadedIds || [] : this.jobState.downloadedIds || []
-      );
-      const failedItems = isCover ? this.jobState.coverFailedItems || {} : this.jobState.failedItems || {};
-      const failedSet = new Set(Object.keys(failedItems));
+      const downloadedSet = new Set(this.jobState.downloadedIds || []);
+      const failedSet = new Set(Object.keys(this.jobState.failedItems || {}));
       this.selectedIds.forEach((id) => {
         if (failedSet.has(id)) statuses[id] = 'failed';
         else if (downloadedSet.has(id)) statuses[id] = 'success';
@@ -13170,7 +9822,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         statusLabel,
         counts,
         jobLog: this.jobLog.slice(),
-        downloadType: this.currentDownloadType,
         concurrency: this._concurrency,
         itemStatuses: {
           ...itemStatuses
@@ -13229,10 +9880,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     // 启动下载循环（由外部调用，这里只做前置准备）
     // downloaderOverride：本次任务临时指定下载器（目前用于「存 Eagle」按钮），不影响全局设置
     async startJob(downloadType = this.currentDownloadType, concurrency = 1, downloaderOverride = '') {
-      if (!this.dataService.isProfilePage()) throw new Error('请在作者主页中使用全量下载。');
+      if (!this.dataService.isProfilePage()) throw new Error('请在作者主页中使用全量推送。');
       await this._ensureJobState();
       if (this.jobRunning) return;
-      if (this.mediaHandler.downloading) throw new Error('当前已有下载任务在进行中。');
+      if (this.mediaHandler.downloading) throw new Error('当前已有推送任务在进行中。');
       const releaseLock = this.mediaHandler._flag_start_download();
       const resuming = this.jobState?.status === 'paused' && downloadType === this.currentDownloadType;
       if (!resuming) this.jobLog = [];
@@ -13254,7 +9905,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       this.emit('jobStarted');
       this._push_log(
         'info',
-        resuming ? (isEagleJob ? '继续推送到 Eagle' : '继续下载') : isEagleJob ? '开始推送到 Eagle' : '开始下载'
+        resuming ? '继续推送到 Eagle' : '开始推送到 Eagle'
       );
       this._push_log('info', '按选中顺序逐条执行（共 ' + this.selectionOrder().length + ' 项被选中）');
       if (resuming) this.emit('jobResumed');
@@ -13280,11 +9931,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       this.jobState.completedAt = 0;
       await this._saveJobState();
       this.emit('stateChanged', this);
-      const downloadType = this.currentDownloadType;
-      const downloadedIds =
-        downloadType === 'cover' ? this.jobState.coverDownloadedIds || [] : this.jobState.downloadedIds || [];
-      const failedItems =
-        downloadType === 'cover' ? this.jobState.coverFailedItems || {} : this.jobState.failedItems || {};
+      const downloadedIds = this.jobState.downloadedIds || [];
+      const failedItems = this.jobState.failedItems || {};
       const downloadedSet = new Set(downloadedIds);
       const failedSet = new Set(Object.keys(failedItems));
       const selectedIdsArray = this.selectionOrder();
@@ -13296,7 +9944,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         if (this.jobState.status === 'completed') this.jobState.completedAt = Date.now();
         await this._saveJobState();
         if (this.jobState.status === 'completed') {
-          this._push_log('info', '没有待下载项，任务完成');
+          this._push_log('info', '没有待推送项，任务完成');
           if (this._downloaderOverride === 'eagle') this._notifyRunSummary();
           this.emit('jobCompleted');
         }
@@ -13306,9 +9954,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       const concurrency = this._concurrency;
       this._push_log(
         'info',
-        this._downloaderOverride === 'eagle' ? '并发数：1（推送按选中顺序串行，保证 Eagle 入库顺序）' : `并发数：${concurrency}`
+        '按选中顺序串行推送，保证 Eagle 入库顺序（并发数：1）'
       );
-      await this._runConcurrentWorkers(pendingIds, downloadType, concurrency, this._downloaderOverride);
+      await this._runConcurrentWorkers(pendingIds, concurrency, this._downloaderOverride);
       if (!this.jobState) return;
       if (this.jobStopRequested) {
         this.jobState.status = this.jobEndRequested ? 'idle' : 'paused';
@@ -13320,17 +9968,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       if (this.jobState.status === 'completed') this.jobState.completedAt = Date.now();
       await this._saveJobState();
       if (this.jobState.status === 'completed') {
-        this._push_log('info', this._downloaderOverride === 'eagle' ? '推送完成' : '下载完成');
+        this._push_log('info', '推送完成');
         if (this._downloaderOverride === 'eagle') this._notifyRunSummary();
         this.emit('jobCompleted');
       }
       this.emit('stateChanged', this);
     }
-    async _downloadOne(awemeId, downloadType, downloaderOverride = '') {
+    async _downloadOne(awemeId, downloaderOverride = '') {
       if (this.jobStopRequested) return;
       const media = this.dataService.feedMediaCache.get(awemeId);
       const isEaglePush = downloaderOverride === 'eagle';
-      const actionWord = isEaglePush ? '推送' : '下载';
+      const actionWord = '推送';
       if (!media) {
         const fakeMedia = {
           awemeId,
@@ -13343,7 +9991,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
           this._lastRunError = this._lastRunError || '缓存中未找到作品';
         }
         this._push_log('failed', '缓存中未找到作品，已标记失败', fakeMedia);
-        this.markFailed(fakeMedia, 'cache_miss', downloadType, '缓存中未找到作品');
+        this.markFailed(fakeMedia, 'cache_miss', '缓存中未找到作品');
         await this._saveJobState();
         this.emit('stateChanged', this);
         this.emit('countsUpdated', this.getCounts());
@@ -13351,26 +9999,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       }
       this._itemStatus[awemeId] = 'running';
       this.emit('stateChanged', this);
-      this._push_log('running', isEaglePush ? '开始推送' : '开始下载', media);
-      const result =
-        downloadType === 'cover'
-          ? await this.mediaHandler._download_cover_logic(media, {
-              alertOnFail: false,
-              downloaderOverride
-            })
-          : await this.mediaHandler._download_media_logic(media, {
+      this._push_log('running', '开始推送', media);
+      const result = await this.mediaHandler._download_media_logic(media, {
               toastTarget: null,
               toast: {
                 update: () => {}
               },
-              toastPrefix: '批量下载',
+              toastPrefix: '批量推送',
               alertOnFail: false,
-              addHistory: true,
               downloaderOverride,
               // 顺序优先：等这一件真的进了 Eagle 素材库再推下一件
               strictOrder: isEaglePush && readPushCfg().strictOrder
             });
-      const reason = result?.reason || (downloadType === 'cover' ? 'cover_download_failed' : 'download_failed');
+      const reason = result?.reason || 'push_failed';
       const errorMessage = result?.message || result?.error_msg || reason;
       if (isEaglePush) {
         // 推送到 Eagle 时按素材计数：saved / skipped / failed 由 _download_media_logic 汇总
@@ -13388,11 +10029,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       }
       if (result?.ok) {
         this._itemStatus[awemeId] = 'success';
-        this.markDownloaded(media, downloadType);
+        this.markDownloaded(media);
         this._push_log('success', actionWord + '成功', media);
       } else {
         this._itemStatus[awemeId] = 'failed';
-        this.markFailed(media, reason, downloadType, errorMessage);
+        this.markFailed(media, reason, errorMessage);
         this._push_log('failed', actionWord + '失败：' + errorMessage, media);
       }
       await this._saveJobState();
@@ -13400,10 +10041,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
       this.emit('countsUpdated', this.getCounts());
       await new Promise((r3) => setTimeout(r3, 500));
     }
-    async _runConcurrentWorkers(pendingIds, downloadType, concurrency, downloaderOverride = '') {
+    async _runConcurrentWorkers(pendingIds, concurrency, downloaderOverride = '') {
       let cursor = 0;
       const total = pendingIds.length;
-      const label = downloaderOverride === 'eagle' ? '推送' : '下载';
+      const label = '推送';
       const worker = async () => {
         while (!this.jobStopRequested) {
           const index = cursor++;
@@ -13412,22 +10053,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
           // 打一行队列位置，方便核对执行顺序是否与选中顺序一致
           this._push_log('info', `${label}队列 ${index + 1}/${total}`, this.dataService.feedMediaCache.get(awemeId));
           try {
-            await this._downloadOne(awemeId, downloadType, downloaderOverride);
+            await this._downloadOne(awemeId, downloaderOverride);
           } catch (error) {
             const media = this.dataService.feedMediaCache.get(awemeId);
             const fallbackMedia = {
               awemeId,
-              desc: '下载异常'
+              desc: '推送异常'
             };
             const errorMessage = error instanceof Error ? error.message : String(error);
-            console.error('[dy-dl] 批量下载任务异常', error);
+            console.error('[dy-dl] 批量推送任务异常', error);
             this._itemStatus[awemeId] = 'failed';
             if (downloaderOverride === 'eagle') {
               this._runStats.failed += 1;
               this._lastRunError = this._lastRunError || errorMessage;
             }
-            this._push_log('failed', '下载异常：' + errorMessage, media || fallbackMedia);
-            this.markFailed(media || fallbackMedia, 'unexpected_error', downloadType, errorMessage);
+            this._push_log('failed', '推送异常：' + errorMessage, media || fallbackMedia);
+            this.markFailed(media || fallbackMedia, 'unexpected_error', errorMessage);
             await this._saveJobState();
             this.emit('stateChanged', this);
             this.emit('countsUpdated', this.getCounts());
@@ -13489,26 +10130,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
   // ─── src/index.ts · 启动 ───────────────────────────────────────────
   var downloader = new Downloader();
   var mediaHandler = new MediaHandler(downloader);
-  var videoHandler = new VideoHandler();
-  var danmakuHandler = new DanmakuHandler();
   var profilePageHandler = new ProfilePageHandler({
     mediaHandler
   });
   var domPatcher = new DOMPatcher({
     downloader,
     mediaHandler,
-    videoHandler,
-    danmakuHandler,
     profilePageHandler
   });
   var hotkeyManager = new HotkeyManager();
-  var registerDownloadHotkey = () => {
-    const features = Config.global.features;
-    if (!features.enable_download_shortcut) return null;
-    const shortcut = features.download_shortcut?.trim();
-    if (!shortcut) return null;
-    return hotkeyManager.addHotkey(shortcut, () => mediaHandler.download_current_media());
-  };
   var registerEagleHotkey = () => {
     const features = Config.global.features;
     if (features.enable_eagle_shortcut === false) return null;
@@ -13516,11 +10146,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     if (!shortcut) return null;
     return hotkeyManager.addHotkey(shortcut, () => mediaHandler.push_current_to_eagle());
   };
-  var disposeDownloadHotkey = registerDownloadHotkey();
   var disposeEagleHotkey = registerEagleHotkey();
   Config.global.events.on('config_change', () => {
-    disposeDownloadHotkey?.dispose();
-    disposeDownloadHotkey = registerDownloadHotkey();
     disposeEagleHotkey?.dispose();
     disposeEagleHotkey = registerEagleHotkey();
   });

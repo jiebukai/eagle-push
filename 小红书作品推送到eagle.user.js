@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.0.2
+// @version      1.2.0
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -66,11 +66,13 @@
     eagleToken: '',
     folderId: '',
     folderName: '',
+    // 平台子文件夹：作者夹的上一级。留空＝用站点默认名（小红书）。
+    // 目录选「图片」时，作者夹建在「图片/小红书」下，不会和抖音、微博的同名作者合并。
+    platformFolderName: '',
     tags: [],
     skipExisting: true,
     authorAsTag: false,
     authorAsFolder: false,
-    sendReferer: true,
     enableShortcuts: true,
     shortcutPush: 's',
     shortcutDownload: 'm',
@@ -78,6 +80,8 @@
     imageFormat: 'jpeg'
   };
   const config = Object.assign({}, DEFAULT_CONFIG, GM_getValue(CONFIG_KEY, {}) || {});
+  // 旧版本存过 sendReferer 开关，现在补请求头是恒开能力，清掉残留键
+  delete config.sendReferer;
   const saveConfig = () => GM_setValue(CONFIG_KEY, config);
   if (!Array.isArray(config.tags)) config.tags = [];
   if (!Array.isArray(config.filenameFields) || config.filenameFields.length === 0) {
@@ -98,6 +102,14 @@
       .trim();
     return text.length > max ? text.slice(0, max).trim() : text;
   };
+
+  // 各平台在 Eagle 里的默认子文件夹名。目录选「图片」这类总目录时，
+  // 作者夹会建在「图片/小红书」下，避免抖音、微博的同名作者被合并到一起。
+  const PLATFORM_FOLDER_FALLBACK = { xiaohongshu: '小红书', rednote: '小红书' };
+  const platformFolderName = () => sanitizeName(
+    config.platformFolderName || PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书',
+    60
+  );
 
   const formatTime = (value) => {
     const ts = Number(value);
@@ -129,14 +141,6 @@
     return '';
   };
 
-  const isNotePage = () => {
-    const url = location.href;
-    return url.includes(`https://www.${currentSite}.com/explore/`) ||
-      url.includes(`https://www.${currentSite}.com/discovery/item/`) ||
-      url.includes(`https://www.${currentSite}.com/user/profile/`) ||
-      /\/explore\/[0-9a-zA-Z]+/.test(location.pathname);
-  };
-
   /** 从 __INITIAL_STATE__ 提取当前作品数据（参考 XHS-Downloader 的取值路径） */
   const extractNote = () => {
     try {
@@ -149,13 +153,46 @@
       if (noteDetailMap) {
         if (noteId && noteDetailMap[noteId]?.note) return noteDetailMap[noteId].note;
         const items = Object.values(noteDetailMap).filter((item) => item && item.note);
-        if (items.length > 0) return items[items.length - 1].note;
+        if (noteId) {
+          // 地址栏已经有作品 id 但对不上缓存：说明 state 还停在上一件，
+          // 这时「取最后一个」会把上一个作品再推一遍，宁可返回空让调用方等。
+          const hit = items.find((item) => String(item.note?.noteId || item.note?.id || item.id || '') === noteId);
+          return hit ? hit.note : null;
+        }
+        if (items.length === 1) return items[0].note;
       }
       return null;
     } catch (err) {
       log.debug('extractNote failed', err);
       return null;
     }
+  };
+
+  /**
+   * 取「与地址栏一致」的作品数据。小红书是单页应用，滚动/点开下一篇时地址栏先变、
+   * __INITIAL_STATE__ 后变，直接用 extractNote() 有概率拿到上一件。这里最多等
+   * timeout 毫秒让两边对齐，仍对不齐就判定为 stale，由调用方提示用户稍后再试。
+   */
+  const resolveNote = async (timeout = 2000) => {
+    const expected = getCurrentNoteId();
+    const deadline = Date.now() + Math.max(0, timeout);
+    let note = null;
+    let actual = '';
+    for (;;) {
+      note = extractNote();
+      actual = note ? String(note.noteId || note.id || '') : '';
+      if (note && (!expected || !actual || actual === expected)) {
+        return { note, stale: false, expected, actual };
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(120);
+    }
+    if (note && (!expected || !actual || actual === expected)) {
+      return { note, stale: false, expected, actual };
+    }
+    // note 有值但对不上 → 真的是「还在切换」；note 为空 → 是「没读到数据」，
+    // 两者提示语不同，别把「刷新页面」的场景说成「等一秒」。
+    return { note: null, stale: Boolean(note), expected, actual };
   };
 
   const getNoteId = (note) => String(note?.noteId || note?.id || getCurrentNoteId() || '');
@@ -180,15 +217,20 @@
       xiaohongshu: /http:\/\/sns-webpic-qc\.xhscdn\.com\/\d+\/[0-9a-z]+\/(\S+)!/,
       rednote: /http:\/\/sns-web-i10\.rednotecdn\.com\/\d+\/[0-9a-z]+\/(\S+)!/
     };
-    const regex = regexBySite[currentSite];
+    const regex = regexBySite[currentSite] || regexBySite.xiaohongshu;
     const format = String(config.imageFormat || 'jpeg').toLowerCase();
     const urls = [];
     images.forEach((item) => {
-      const raw = item?.urlDefault || item?.url || '';
+      const raw = String(item?.urlDefault || item?.url || '').trim();
+      if (!raw) return;
       const match = raw.match(regex);
       if (match && match[1]) {
         urls.push(`https://ci.xiaohongshu.com/${match[1]}?imageView2/format/${format}`);
+        return;
       }
+      // 站方换了 CDN 路径结构时正则匹配不上，原来的写法会直接丢图；
+      // 退回到页面给的直链，至少还能推上去（可能是 webp 等原始格式）。
+      if (/^https?:\/\//i.test(raw)) urls.push(raw);
     });
     return urls;
   };
@@ -197,7 +239,8 @@
   const buildVideoUrls = (note) => {
     try {
       const key = note?.video?.consumer?.originVideoKey;
-      if (key) return [`https://sns-video-bd.xhscdn.com/${key}`];
+      const videoHost = currentSite === 'rednote' ? 'sns-video-bd.rednotecdn.com' : 'sns-video-bd.xhscdn.com';
+      if (key) return [`https://${videoHost}/${String(key).replace(/^\/+/, '')}`];
       const streams = Object.values(note?.video?.media?.stream || {}).flat();
       if (streams.length === 0) return [];
       streams.sort((a, b) => (Number(b?.height) || 0) - (Number(a?.height) || 0));
@@ -280,14 +323,24 @@
         return sanitizeName(extractor(note), field === '作品描述' ? 60 : 40);
       })
       .filter(Boolean);
-    const name = parts.join('_');
+    // 多字段拼接后再整体截断：单字段 40 字 × 4 字段就能顶到 160 字，
+    // 而 Eagle / Windows 侧对文件名另有上限，超长会直接失败。
+    const name = sanitizeName(parts.join('_'), 120);
     return name || sanitizeName(noteTitle(note) || getNoteId(note) || '小红书作品', 80);
   };
 
-  /** 作品页面地址（写进 Eagle 的来源 URL，也是查重依据） */
+  /**
+   * 作品页面地址（写进 Eagle 的来源 URL，也是查重依据）。
+   * 必须统一成 /explore/<id> 一种形态：从主页弹层点开时地址栏是
+   * /user/profile/xxx?modal_id=yyy，若把它当 website 存进去，下次从详情页
+   * 推送时查重就对不上，会重复入库。
+   */
   const buildWebsite = (note) => {
     const id = getNoteId(note);
-    return id ? `https://www.${currentSite}.com/explore/${id}` : location.href.split('?')[0];
+    if (id) return `https://www.${currentSite}.com/explore/${id}`;
+    const fromUrl = getCurrentNoteId();
+    if (fromUrl) return `https://www.${currentSite}.com/explore/${fromUrl}`;
+    return location.href.split('?')[0];
   };
 
   const buildAnnotation = (note) => {
@@ -311,6 +364,9 @@
   // ╚════════════════════════════════════════════════════════════╝
 
   const EAGLE_MEDIA_HOSTS = ['xiaohongshu.com', 'xhscdn.com', 'rednote.com', 'rednotecdn.com'];
+
+  /** 文件夹树 / 标签缓存的存活时间：Eagle 侧改名、删夹后最多这么久就会重新拉取 */
+  const FOLDER_TREE_TTL_MS = 10 * 1000;
 
   const EAGLE_API_MAP = {
     appInfo: {
@@ -351,8 +407,12 @@
     baseURL: String(config.eagleURL || DEFAULT_CONFIG.eagleURL).replace(/\/+$/, ''),
     apiStyle: null,
     folderTree: null,
+    folderTreeAt: 0,
     tagNames: null,
+    tagNamesAt: 0,
     lookupCache: new Map(),
+    batchKey: '',
+    platformFolderWarned: false,
 
     request(path, method, data) {
       return new Promise((resolve, reject) => {
@@ -363,7 +423,8 @@
           url: this.baseURL + path,
           headers,
           data: data ? JSON.stringify(data) : undefined,
-          timeout: 15000,
+          // 本地 HTTP 服务，8 秒还没响应基本就是 Eagle 卡住了，没必要让用户干等 15 秒
+          timeout: 8000,
           onload: (res) => {
             let parsed;
             try {
@@ -396,18 +457,24 @@
 
     async getApiStyle(force) {
       if (this.apiStyle && !force) return this.apiStyle;
+      if (!force && this.apiStyleFailedAt && Date.now() - this.apiStyleFailedAt < 5000) {
+        // 刚刚失败过就别再连打两次探测：面板一次渲染会并发问文件夹和标签
+        throw new Error('Eagle API 暂时不可用');
+      }
       let lastError = null;
       for (const style of ['v2', 'v1']) {
         const spec = EAGLE_API_MAP.appInfo[style];
         try {
           await this.request(spec.path, spec.method);
           this.apiStyle = style;
+          this.apiStyleFailedAt = 0;
           return style;
         } catch (err) {
           lastError = err;
         }
       }
       this.apiStyle = null;
+      this.apiStyleFailedAt = Date.now();
       throw lastError || new Error('Eagle API 不可用');
     },
 
@@ -440,7 +507,8 @@
     },
 
     async getFolders(force) {
-      if (!force && Array.isArray(this.folderTree)) return this.folderTree;
+      const expired = !this.folderTreeAt || Date.now() - this.folderTreeAt > FOLDER_TREE_TTL_MS;
+      if (!force && Array.isArray(this.folderTree) && !expired) return this.folderTree;
       const style = await this.getApiStyle();
       const all = [];
       if (style === 'v2') {
@@ -460,6 +528,7 @@
         all.push(...this.extractList(response));
       }
       this.folderTree = this.buildFolderTree(all);
+      this.folderTreeAt = Date.now();
       return this.folderTree;
     },
 
@@ -491,7 +560,8 @@
     },
 
     async getTags(force) {
-      if (!force && Array.isArray(this.tagNames)) return this.tagNames;
+      const expired = !this.tagNamesAt || Date.now() - this.tagNamesAt > FOLDER_TREE_TTL_MS;
+      if (!force && Array.isArray(this.tagNames) && !expired) return this.tagNames;
       const style = await this.getApiStyle();
       const raw = [];
       if (style === 'v2') {
@@ -515,6 +585,7 @@
         if (name && String(name).trim()) names.add(String(name).trim());
       });
       this.tagNames = Array.from(names).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+      this.tagNamesAt = Date.now();
       return this.tagNames;
     },
 
@@ -547,24 +618,77 @@
       if (!safe) return '';
       const response = await this.callApi('folderCreate', { name: safe, parent: parentId || '' });
       const id = response && response.data && response.data.id ? response.data.id : '';
-      this.folderTree = null;
+      // 原来这里直接把 folderTree 置 null，图集每张图都会各自重拉一次整棵树；
+      // 现在把新节点挂回已缓存的树，一次批次只拉一次。
+      if (id && Array.isArray(this.folderTree)) {
+        const node = { id, name: safe, children: [] };
+        const parentNode = parentId ? this.findFolderById(this.folderTree, parentId) : null;
+        if (parentNode) {
+          if (!Array.isArray(parentNode.children)) parentNode.children = [];
+          parentNode.children.push(node);
+        } else if (!parentId) {
+          this.folderTree.push(node);
+        } else {
+          this.folderTree = null;
+          this.folderTreeAt = 0;
+        }
+      }
       return id || '';
     },
 
     /**
-     * 解析「作者名」对应的文件夹 id：优先用已存在的同名文件夹，没有就在
-     * 当前目标文件夹（或根目录）下创建一个。
+     * 解析「作者文件夹」的父级：在目标文件夹（config.folderId）下找平台子文件夹
+     * （默认「小红书」，可在设置里改名）。
+     * - 目标文件夹本身就是平台夹（名字等于平台名）时直接用它，避免建出
+     *   「图片/小红书/小红书/作者」这种二次下探。
+     * - 找不到平台夹就回退到目标文件夹本身，不自动创建——自动建夹会掩盖
+     *   「目录选错了」这类配置错误，用户还以为已经在按平台分。
      */
-    async resolveAuthorFolder(authorName) {
+    resolvePlatformFolderId(tree) {
+      const baseId = config.folderId || '';
+      const want = platformFolderName();
+      const baseNode = baseId ? this.findFolderById(tree, baseId) : null;
+      if (!baseNode) return baseId;
+      if (String(baseNode.name || '').trim() === want) return baseId;
+      const child = (Array.isArray(baseNode.children) ? baseNode.children : [])
+        .find((node) => String(node.name || '').trim() === want);
+      if (child && child.id) return child.id;
+      if (!this.platformFolderWarned) {
+        this.platformFolderWarned = true;
+        showToast(`⚠️ 没在「${baseNode.name || '目标文件夹'}」下找到「${want}」子文件夹，素材会直接放进该文件夹`, 6000);
+      }
+      return baseId;
+    },
+
+    /**
+     * 解析「作者名」对应的文件夹 id：优先用已存在的同名文件夹，没有就在
+     * 平台子文件夹（或目标文件夹/根目录）下创建一个。
+     * batchKey 变化（新的一次推送）时强制重拉一次树，避免 Eagle 里刚改过名字
+     * 或删掉文件夹后，脚本还拿着旧 id 把素材推进「未分类」。
+     */
+    async resolveAuthorFolder(authorName, batchKey) {
       const safe = sanitizeName(authorName, 60);
       if (!safe) return '';
-      const tree = await this.getFolders();
-      const parentId = config.folderId || '';
-      const parentNode = parentId ? this.findFolderById(tree, parentId) : null;
-      const scope = parentNode ? parentNode.children : tree;
-      const found = this.findFolderByName(scope, safe);
-      if (found && found.id) return found.id;
-      return await this.createFolder(safe, parentId);
+      const key = String(batchKey || '');
+      if (key && key !== this.batchKey) {
+        this.batchKey = key;
+        this.folderTree = null;
+        this.folderTreeAt = 0;
+      }
+      const locate = async (tree) => {
+        const parentId = this.resolvePlatformFolderId(tree);
+        const parentNode = parentId ? this.findFolderById(tree, parentId) : null;
+        const scope = parentNode ? parentNode.children : tree;
+        return { parentId, found: this.findFolderByName(scope, safe) };
+      };
+      let hit = await locate(await this.getFolders());
+      if (!hit.found) {
+        // 缓存里没有：先强制刷新一次，确认 Eagle 侧确实没有同名文件夹再创建，
+        // 否则会在作者改名/手动建夹之后重复建出一堆同名文件夹。
+        hit = await locate(await this.getFolders(true));
+      }
+      if (hit.found && hit.found.id) return hit.found.id;
+      return await this.createFolder(safe, hit.parentId);
     },
 
     normalizeUrl(url) {
@@ -580,10 +704,13 @@
     },
 
     /** 按来源 URL + 文件名在 Eagle 里查重（v1 的 url 查询是子串匹配，必须逐条复核） */
-    async findExisting(task) {
+    async findExisting(task, options) {
       const website = String(task?.website || '').trim();
       if (!website) return false;
       const cacheKey = this.normalizeUrl(website) || website;
+      const fresh = Boolean(options && options.fresh);
+      // 缓存原来永不过期：同一作品推第二次时仍命中旧结果，会再 addFromURL 一次。
+      if (fresh) this.lookupCache.delete(cacheKey);
       let items = this.lookupCache.get(cacheKey);
       if (!Array.isArray(items)) {
         const response = await this.callApi('itemLookupByUrl', { url: website, limit: 100 });
@@ -597,6 +724,29 @@
       });
     },
 
+    /**
+     * 等素材真正进库。Eagle 的 item/add 只是把下载任务排进队列就返回，
+     * 图集多张图时若立刻返回，用户看到「全部成功」但库里其实还在下，
+     * 失败（防盗链过期等）也无从得知。这里轮询到条目出现且 size>0 为止。
+     */
+    async waitUntilIndexed(task, options) {
+      const opts = options || {};
+      const timeoutMs = Number(opts.timeoutMs || 30000);
+      const intervalMs = Number(opts.intervalMs || 800);
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        let hit = false;
+        try {
+          hit = await this.findExisting(task, { fresh: true });
+        } catch (err) {
+          log.debug('waitUntilIndexed lookup failed', err);
+        }
+        if (hit) return true;
+        if (Date.now() >= deadline) return false;
+        await sleep(intervalMs);
+      }
+    },
+
     buildDownloadHeaders(rawUrl) {
       const url = String(rawUrl || '').trim();
       if (!/^https?:\/\//i.test(url)) return undefined;
@@ -608,7 +758,10 @@
       }
       const matched = EAGLE_MEDIA_HOSTS.some((suffix) => host === suffix || host.endsWith('.' + suffix));
       if (!matched) return undefined;
-      const headers = { Referer: 'https://www.xiaohongshu.com/' };
+      // Referer 原来写死 xiaohongshu.com，在 rednote 站点上防盗链对不上；
+      // 按媒体域名归属站点来发，两个站点各自匹配自己的 CDN。
+      const isRednoteHost = host.endsWith('rednote.com') || host.endsWith('rednotecdn.com');
+      const headers = { Referer: isRednoteHost ? 'https://www.rednote.com/' : 'https://www.xiaohongshu.com/' };
       if (navigator.userAgent) headers['User-Agent'] = navigator.userAgent;
       return headers;
     },
@@ -625,7 +778,6 @@
       });
     }
   };
-
   // ╔════════════════════════════════════════════════════════════╗
   // ║ 5. 样式                                                    ║
   // ╚════════════════════════════════════════════════════════════╝
@@ -1002,6 +1154,13 @@
     downloadShortcut.placeholder = 'M / Ctrl+Shift+M';
     addField('下载快捷键', downloadShortcut);
 
+    const platformInput = document.createElement('input');
+    platformInput.className = 'xhs-eagle-input';
+    platformInput.value = config.platformFolderName || '';
+    platformInput.placeholder = PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书';
+    addField('平台文件夹名', platformInput);
+    addHint(`勾选「作者名为文件夹」时，作者夹建在目标文件夹下的「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」子文件夹里（留空用默认名）。这样抖音、微博的同名作者不会串到同一个夹。`);
+
     const switchRow = document.createElement('div');
     switchRow.className = 'xhs-eagle-row';
     const makeCheck = (labelText, checked, onToggle) => {
@@ -1010,7 +1169,12 @@
       const input = document.createElement('input');
       input.type = 'checkbox';
       input.checked = checked;
-      input.addEventListener('change', () => onToggle(input.checked));
+      input.addEventListener('change', () => {
+        onToggle(input.checked);
+        // 勾选即生效并落盘。原来只改内存，关掉设置面板就丢了，
+        // 用户以为已经改过，下次推送还是老行为。
+        saveConfig();
+      });
       const text = document.createElement('span');
       text.textContent = labelText;
       wrap.appendChild(input);
@@ -1019,6 +1183,7 @@
     };
     switchRow.appendChild(makeCheck('启用快捷键', config.enableShortcuts !== false, (value) => {
       config.enableShortcuts = value;
+      registerHotkeys();
     }));
     switchRow.appendChild(makeCheck('跳过已存在的素材', config.skipExisting !== false, (value) => {
       config.skipExisting = value;
@@ -1064,6 +1229,7 @@
       config.eagleToken = tokenInput.value.trim();
       config.shortcutPush = pushShortcut.value.trim() || 's';
       config.shortcutDownload = downloadShortcut.value.trim() || 'm';
+      config.platformFolderName = sanitizeName(platformInput.value, 60);
       config.imageFormat = imageFormat.value || 'jpeg';
       const fields = fieldsInput.value.split(/[,，]/).map((item) => item.trim()).filter((item) => NAME_FIELDS.includes(item));
       config.filenameFields = fields.length > 0 ? fields : [...DEFAULT_CONFIG.filenameFields];
@@ -1229,7 +1395,7 @@
       if (config.authorAsTag && author && !pushTags.includes(author)) pushTags.push(author);
       addKV('将写入标签', pushTags.length > 0 ? pushTags.join('、') : '无（素材不带标签）');
       addKV('目标文件夹', config.authorAsFolder
-        ? `${sanitizeName(author, 60) || '作者名'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
+        ? `${sanitizeName(author, 60) || '作者名'}${config.folderName ? `（在 ${config.folderName}/${platformFolderName()} 下）` : `（在根目录/${platformFolderName()} 下）`}`
         : (config.folderName || '根目录'));
 
       addSection(`媒体直链（${mediaDetails.length} 条）`);
@@ -1329,7 +1495,14 @@
   };
 
   const pushCurrentToEagle = async () => {
-    const note = extractNote();
+    // 先让「地址栏作品 id」和「页面状态里的作品」对齐，避免滚动/切换作品的瞬间
+    // 把上一件再推一遍（Eagle 侧表现为同一件素材多份）。
+    const resolved = await resolveNote(2000);
+    if (resolved.stale) {
+      showToast('⏳ 作品还在切换，等 1 秒再按一次', 4000);
+      return { ok: false, stale: true };
+    }
+    const note = resolved.note;
     if (!note) {
       showToast('❌ 没读到作品数据，请刷新页面后重试（或先点开该作品）');
       return { ok: false };
@@ -1344,33 +1517,49 @@
       const author = noteAuthor(note);
       if (author && !tags.includes(author)) tags.push(author);
     }
+    const batchId = `xhs:${getNoteId(note)}:${Date.now()}`;
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
-      const authorFolderId = await eagle.resolveAuthorFolder(noteAuthor(note));
+      const authorFolderId = await eagle.resolveAuthorFolder(noteAuthor(note), batchId);
       if (authorFolderId) targetFolderId = authorFolderId;
     }
     const folders = targetFolderId ? [targetFolderId] : [];
     let saved = 0;
     let skipped = 0;
     let failed = 0;
+    let unconfirmed = 0;
     let firstError = '';
     showToast(`正在推送到 Eagle（共 ${tasks.length} 个文件）...`, 60000);
     for (const task of tasks) {
       try {
-        if (config.skipExisting !== false && await eagle.findExisting(task)) {
+        if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
           skipped += 1;
           continue;
         }
-        await eagle.addFromURL({
+        const payload = {
           url: task.url,
           name: task.name,
           website: task.website,
           tags,
           folders,
-          annotation: `${task.annotation}\n[dedupe] ${task.dedupeTag}`,
-          headers: config.sendReferer !== false ? eagle.buildDownloadHeaders(task.url) : undefined
-        });
+          annotation: task.annotation,
+          // 补 Referer / UA 是推送成功的关键（小红书 CDN 有防盗链），恒开，不再做开关
+          headers: eagle.buildDownloadHeaders(task.url)
+        };
+        try {
+          await eagle.addFromURL(payload);
+        } catch (err) {
+          // 防盗链签名偶发失效时重试一次就能过；仍是失败才算真失败
+          log.warn('push retry once', task, err);
+          await sleep(400);
+          await eagle.addFromURL(payload);
+        }
         saved += 1;
+        // 刚推完就把这条 URL 的查重缓存清掉，否则同一件再推一次仍会入库
+        eagle.lookupCache.delete(eagle.normalizeUrl(task.website) || task.website);
+        // 等 Eagle 真的把素材写进库再算成功（图集多图时避免「全成功但库里没有」）
+        const indexed = await eagle.waitUntilIndexed(task, { timeoutMs: 30000, intervalMs: 800 });
+        if (!indexed) unconfirmed += 1;
       } catch (err) {
         failed += 1;
         firstError = firstError || String((err && err.message) || err);
@@ -1381,14 +1570,17 @@
     if (saved > 0) parts.push(`${saved} 成功`);
     if (skipped > 0) parts.push(`${skipped} 跳过`);
     if (failed > 0) parts.push(`${failed} 失败`);
+    if (unconfirmed > 0) parts.push(`${unconfirmed} 待确认入库`);
     if (failed > 0 && saved === 0) {
       showToast(`❌ 推送失败：${firstError || '未知原因'}`, 10000);
     } else if (failed > 0) {
       showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
+    } else if (unconfirmed > 0) {
+      showToast(`⚠️ 已提交到 Eagle：${parts.join('，')}；超过 30 秒还没入库，请到 Eagle 里确认`, 10000);
     } else {
       showToast(`✅ 已推送到 Eagle：${parts.join('，')}`, 8000);
     }
-    return { ok: failed === 0, saved, skipped, failed };
+    return { ok: failed === 0, saved, skipped, failed, unconfirmed };
   };
 
   const downloadViaGM = (url, name) => new Promise((resolve, reject) => {
@@ -1396,7 +1588,8 @@
       method: 'GET',
       url,
       responseType: 'blob',
-      headers: config.sendReferer !== false ? (eagle.buildDownloadHeaders(url) || {}) : {},
+      // 补 Referer / UA 恒开：小红书 CDN 有防盗链，缺头必然 403
+      headers: eagle.buildDownloadHeaders(url) || {},
       timeout: 120000,
       onload: (res) => {
         if (!(res.status >= 200 && res.status < 300)) {
@@ -1429,7 +1622,12 @@
   };
 
   const downloadCurrent = async () => {
-    const note = extractNote();
+    const resolved = await resolveNote(2000);
+    if (resolved.stale) {
+      showToast('⏳ 作品还在切换，等 1 秒再按一次', 4000);
+      return { ok: false, stale: true };
+    }
+    const note = resolved.note;
     if (!note) {
       showToast('❌ 没读到作品数据，请刷新页面后重试');
       return { ok: false };
@@ -1501,7 +1699,9 @@
   };
 
   const eagleTargetLabel = () => {
-    const folder = config.folderName || (config.folderId ? '(已选文件夹)' : '根目录');
+    const base = config.folderName || (config.folderId ? '(已选文件夹)' : '根目录');
+    // 勾了「作者名为文件夹」时把平台层带出来，免得用户以为还推在老位置
+    const folder = config.authorAsFolder ? `${base}/${platformFolderName()}/作者名` : base;
     const tagCount = Array.isArray(config.tags) ? config.tags.length : 0;
     return `${folder} · ${tagCount > 0 ? `${tagCount} 个标签` : '无标签'}`;
   };
@@ -1792,14 +1992,21 @@
     const parsed = parseShortcut(shortcut);
     if (!parsed) return () => {};
     const listener = (ev) => {
+      // 中文输入法组合过程中 key 是 'Process'，按 Esc 取消也会触发一次 keydown，
+      // 不拦住的话打字打到一半就会被当成快捷键
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (!matchesShortcut(ev, parsed)) return;
       const active = document.activeElement;
-      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' || active.isContentEditable)) return;
+      // 单字母快捷键会和小红书站内快捷键撞车（s 收藏、m 更多菜单等），
+      // 捕获阶段拦下并终止传播，别让页面再处理一次
       ev.preventDefault();
+      ev.stopPropagation();
       handler();
     };
-    document.addEventListener('keydown', listener);
-    return () => document.removeEventListener('keydown', listener);
+    document.addEventListener('keydown', listener, true);
+    return () => document.removeEventListener('keydown', listener, true);
   };
 
   const registerHotkeys = () => {
@@ -1847,14 +2054,30 @@
     setupFab();
     registerHotkeys();
     registerMenu();
-    // 单页应用路由切换时刷新卡片内容
+    // 单页应用路由切换时刷新卡片内容。原来用 1.5 秒轮询 location.href：
+    // 常驻定时器有开销，且切作品后最多 1.5 秒卡片还显示上一件。
+    // 改成拦截 history 的 pushState/replaceState + popstate，切路由时立即响应。
     let lastHref = location.href;
-    setInterval(() => {
+    const onRouteChange = () => {
       if (location.href === lastHref) return;
       lastHref = location.href;
       noteCache = null;
       if (panelOpen) renderPanel();
-    }, 1500);
+    };
+    for (const method of ['pushState', 'replaceState']) {
+      const original = history[method];
+      if (typeof original !== 'function') continue;
+      history[method] = function patched(...args) {
+        const ret = original.apply(this, args);
+        try {
+          onRouteChange();
+        } catch (err) {
+          log.debug('route change failed', err);
+        }
+        return ret;
+      };
+    }
+    window.addEventListener('popstate', onRouteChange);
     log.info('小红书推送eagle 已加载', location.href);
   };
 

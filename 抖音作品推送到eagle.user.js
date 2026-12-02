@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.0.2
+// @version         3.1.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -1013,6 +1013,9 @@
             base_url: 'http://127.0.0.1:41595',
             folder_id: '',
             folder_name: '',
+            // 平台子文件夹：作者夹的上一级。留空＝用默认名「抖音」。
+            // 目录选「图片」时，作者夹建在「图片/抖音」下，不会和微博、小红书同名作者合并。
+            platform_folder_name: '',
             tags: [],
             skip_existing: true,
             author_as_tag: false,
@@ -2776,6 +2779,22 @@ return (${body})`
             children: [
               jsx('span', {
                 className: configModalStyles.label,
+                children: '平台文件夹名'
+              }),
+              jsx('input', {
+                className: configModalStyles.input,
+                type: 'text',
+                value: eagleCfg.platform_folder_name || '',
+                placeholder: '抖音',
+                onChange: (e3) => setEagleField({ platform_folder_name: e3.target.value.trim() })
+              })
+            ]
+          }),
+          jsx('div', {
+            className: configModalStyles.row,
+            children: [
+              jsx('span', {
+                className: configModalStyles.label,
                 children: '标签'
               }),
               jsx('span', {
@@ -2862,7 +2881,7 @@ return (${body})`
                       })
                   }),
                   jsx('span', {
-                    children: '作者名为文件夹（在目标文件夹下按作者名建子文件夹）'
+                    children: '作者名为文件夹（在目标文件夹的平台子文件夹下按作者名建子文件夹）'
                   })
                 ]
               })
@@ -3463,6 +3482,8 @@ return (${body})`
       this.folderTreeAt = 0;
       // 每个推送批次开头强制重拉一次文件夹树（见 resolveAuthorFolder）
       this._authorFolderBatchKey = '';
+      // 「平台子文件夹没找到」只提示一次
+      this._platformFolderWarned = false;
       this.tagNames = null;
       this.lookupCache = new Map();
     }
@@ -3739,16 +3760,40 @@ return (${body})`
       return id;
     }
     /**
-     * 解析「作者名」对应的文件夹 id：优先用已有同名文件夹，没有就在
-     * parentId（通常是设置里的目标文件夹）下创建；返回空串表示无法定位。
+     * 作者夹的父级：在目标文件夹（config.folder_id）下找平台子文件夹（默认「抖音」）。
+     * - 目标文件夹本身就是平台夹时直接用，避免建出「图片/抖音/抖音/作者」。
+     * - 找不到平台夹就回退目标文件夹本身，不自动创建：自动建夹会掩盖
+     *   「目录选错了」这类配置错误。
      */
-    async resolveAuthorFolder(authorName, parentId = '', batchKey = '') {
+    resolvePlatformFolderId(tree, baseId, platformName) {
+      const want = EagleClient.safeFolderName(platformName || '抖音');
+      const base = String(baseId || '');
+      const baseNode = base ? EagleClient.findFolderById(tree, base) : null;
+      if (!baseNode) return base;
+      if (String(baseNode.name || '').trim() === want) return base;
+      const children = Array.isArray(baseNode.children) ? baseNode.children : [];
+      const child = children.find((node) => String(node.name || '').trim() === want);
+      if (child && child.id) return child.id;
+      if (!this._platformFolderWarned) {
+        this._platformFolderWarned = true;
+        console.warn(
+          `[dy-dl] 没在「${baseNode.name || '目标文件夹'}」下找到「${want}」子文件夹，素材会直接放进该文件夹`
+        );
+      }
+      return base;
+    }
+    /**
+     * 解析「作者名」对应的文件夹 id：优先用已有同名文件夹，没有就在
+     * 平台子文件夹（parentId 下的「抖音」）下创建；返回空串表示无法定位。
+     */
+    async resolveAuthorFolder(authorName, parentId = '', batchKey = '', platformName = '抖音') {
       const safe = EagleClient.safeFolderName(authorName);
       if (!safe) return '';
       const lookup = (tree) => {
-        const parentNode = parentId ? EagleClient.findFolderById(tree, parentId) : null;
+        const scopedParent = this.resolvePlatformFolderId(tree, parentId, platformName);
+        const parentNode = scopedParent ? EagleClient.findFolderById(tree, scopedParent) : null;
         const scope = parentNode ? parentNode.children : tree;
-        return EagleClient.findFolderByName(scope, safe);
+        return { scopedParent, found: EagleClient.findFolderByName(scope, safe) };
       };
       // 每换一个推送批次就重新拉一次树：用户可能在两次推送之间改名 / 删了文件夹，
       // 用旧树会把已删除的文件夹 id 传回 Eagle，Eagle 只会把它丢进「未分类」。
@@ -3757,14 +3802,14 @@ return (${body})`
         this.folderTree = null;
         this.folderTreeAt = 0;
       }
-      const found = lookup(await this.getFolders());
-      if (found && found.id) return found.id;
+      let hit = lookup(await this.getFolders());
+      if (hit.found && hit.found.id) return hit.found.id;
       // 缓存里没有同名文件夹：可能是作者改了名，也可能是用户在 Eagle 里手动改了名/删了文件夹。
       // 这时先强制刷新一次树再找，避免又新建一个重复文件夹（新建之后用户一删，
       // 缓存里就留下一个「名字对但 id 已失效」的节点，之后所有推送都会掉进「未分类」）。
-      const fresh = lookup(await this.getFolders(true));
-      if (fresh && fresh.id) return fresh.id;
-      return await this.createFolder(safe, parentId);
+      hit = lookup(await this.getFolders(true));
+      if (hit.found && hit.found.id) return hit.found.id;
+      return await this.createFolder(safe, hit.scopedParent);
     }
     normalizeUrl(url) {
       return String(url || '')
@@ -3975,7 +4020,8 @@ return (${body})`
           const authorFolderId = await client.resolveAuthorFolder(
             authorName,
             config.folder_id || '',
-            options._dyBatchId || ''
+            options._dyBatchId || '',
+            config.platform_folder_name || '抖音'
           );
           if (authorFolderId) folders = [authorFolderId];
         } catch (err) {
@@ -8091,6 +8137,7 @@ return (${body})`
     const eagleAuthorAsFolder = eagleCfgNow.author_as_folder === true;
     const eagleTargetLabel =
       (eagleCfgNow.folder_name || '根目录') +
+      (eagleAuthorAsFolder ? '/' + (eagleCfgNow.platform_folder_name || '抖音') + '/作者名' : '') +
       ' · ' +
       (selectedEagleTags.length > 0 ? selectedEagleTags.length + ' 个标签' : '无标签') +
       (eagleAuthorAsFolder ? ' · 作者文件夹' : '') +
@@ -9223,10 +9270,15 @@ return (${body})`
       since: dbBlockedAt || 0
     }),
     /** 调试用：查「作者名 → 文件夹 id」的解析结果（排查推送掉进「未分类」） */
-    resolveAuthorFolder: (name, parentId = '', batchKey = '') =>
+    resolveAuthorFolder: (name, parentId = '', batchKey = '', platformName) =>
       getEagleClient({
         baseURL: Config.global.features.downloader_config?.eagle?.base_url
-      }).resolveAuthorFolder(name, parentId, batchKey),
+      }).resolveAuthorFolder(
+        name,
+        parentId,
+        batchKey,
+        platformName || Config.global.features.downloader_config?.eagle?.platform_folder_name || '抖音'
+      ),
     /** 调试用：查当前详情页解析到的作品（排查「推送成上一个作品」） */
     resolveCurrentMedia: (timeout) => mediaHandler.resolve_current_media(timeout),
     currentMedia: () => mediaHandler.current_media,

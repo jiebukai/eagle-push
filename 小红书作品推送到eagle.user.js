@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.0
+// @version      1.3.1
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -795,7 +795,7 @@
 .xhs-eagle-item-active{background:rgba(64,150,255,0.28);color:#fff;}
 .xhs-eagle-item-manual{color:#ffd79a;}
 .xhs-eagle-manual{margin:0 14px 10px;padding:9px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.06);color:#fff;font-size:13px;outline:none;flex-shrink:0;}
-.xhs-eagle-foot{display:flex;justify-content:space-between;padding:0 14px 12px;font-size:12px;color:rgba(255,255,255,0.45);flex-shrink:0;}
+.xhs-eagle-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:0 14px 12px;font-size:12px;color:rgba(255,255,255,0.45);flex-shrink:0;}
 .xhs-eagle-state-msg{padding:24px;text-align:center;color:rgba(255,255,255,0.55);font-size:12px;}
 .xhs-eagle-modal{position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:2147483200;background:rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;}
 .xhs-eagle-modal-box{width:620px;max-width:94vw;max-height:86vh;display:flex;flex-direction:column;background:rgba(28,28,30,0.98);border:1px solid rgba(255,255,255,0.12);border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,0.5);color:#fff;font-size:13px;font-family:sans-serif;overflow:hidden;}
@@ -806,6 +806,11 @@
 .xhs-eagle-field-label{width:110px;flex-shrink:0;color:rgba(255,255,255,0.65);font-size:12px;}
 .xhs-eagle-input{flex:1;min-width:0;box-sizing:border-box;padding:8px 11px;border-radius:8px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#fff;font-size:12.5px;outline:none;}
 .xhs-eagle-check{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:rgba(255,255,255,0.85);}
+.xhs-eagle-checks{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin:10px 0 14px;}
+.xhs-eagle-panel-esc{flex-shrink:0;padding:6px 10px;border:1px solid rgba(255,255,255,0.18);border-radius:6px;background:transparent;color:rgba(255,255,255,0.7);font-size:11.5px;cursor:pointer;}
+.xhs-eagle-panel-esc:hover{background:rgba(255,255,255,0.1);color:#fff;}
+.xhs-eagle-panel-save{padding:4px 16px;border:none;border-radius:14px;background:#ff2442;color:#fff;font-size:12px;cursor:pointer;font-weight:500;}
+.xhs-eagle-panel-save:hover{background:#ff4560;}
 .xhs-eagle-btn{padding:7px 16px;border-radius:20px;border:1px solid rgba(255,255,255,0.25);background:rgba(255,255,255,0.08);color:#fff;font-size:12.5px;cursor:pointer;}
 .xhs-eagle-btn-main{padding:7px 18px;border-radius:20px;border:none;background:#ff2442;color:#fff;font-size:12.5px;cursor:pointer;font-weight:500;}
 .xhs-eagle-section{margin:16px 0 8px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.12);font-size:13px;font-weight:600;color:rgba(255,255,255,0.92);}
@@ -899,6 +904,7 @@
     // 弹层内部的选中状态（手动新增的标签要立刻可见）
     let localTags = Array.isArray(config.tags) ? [...config.tags] : [];
     let localFolderId = String(config.folderId || '');
+    let localFolderName = String(config.folderName || '');
     let keyword = '';
     // 折叠状态：存「被收起」的文件夹 id。默认只留一级，深层靠搜索直接定位。
     const collapsedFolders = new Set();
@@ -907,13 +913,23 @@
     let loading = true;
     let loadError = '';
 
+    // 选择只改弹层内的临时状态，点「保存」才写回配置——避免手滑点一下就改了推送目标
     const emitTags = (next) => {
       localTags = next;
-      if (typeof settings.onChange === 'function') settings.onChange({ tags: next });
     };
     const emitFolder = (id, name) => {
       localFolderId = id;
-      if (typeof settings.onChange === 'function') settings.onChange({ folder_id: id, folder_name: name });
+      localFolderName = name;
+    };
+    const commitSelection = () => {
+      if (typeof settings.onChange === 'function') {
+        if (isFolder) {
+          settings.onChange({ folder_id: localFolderId, folder_name: localFolderId ? (localFolderName || '') : '' });
+        } else {
+          settings.onChange({ tags: localTags.slice() });
+        }
+      }
+      close();
     };
 
     const head = document.createElement('div');
@@ -921,9 +937,12 @@
     const search = document.createElement('input');
     search.className = 'xhs-eagle-search';
     search.placeholder = isFolder ? '搜索文件夹...' : '搜索标签...';
-    const hint = document.createElement('span');
-    hint.className = 'xhs-eagle-panel-hint';
-    hint.textContent = isFolder ? '单选' : '可多选';
+    const escBtn = document.createElement('button');
+    escBtn.type = 'button';
+    escBtn.className = 'xhs-eagle-panel-esc';
+    escBtn.textContent = 'Esc 关闭';
+    escBtn.title = '关闭并放弃本次选择';
+    escBtn.addEventListener('click', () => close());
     head.appendChild(search);
     let expandBtn = null;
     if (isFolder) {
@@ -933,7 +952,7 @@
       expandBtn.textContent = '展开全部';
       head.appendChild(expandBtn);
     }
-    head.appendChild(hint);
+    head.appendChild(escBtn);
     panel.appendChild(head);
 
     const list = document.createElement('div');
@@ -951,9 +970,16 @@
     const foot = document.createElement('div');
     foot.className = 'xhs-eagle-foot';
     const footLeft = document.createElement('span');
-    footLeft.textContent = isFolder ? '点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级' : '点击切换；黄字为手动新增的标签';
+    footLeft.textContent = isFolder
+      ? '单选：点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级'
+      : '可多选：点击切换；黄字为手动新增的标签';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'xhs-eagle-panel-save';
+    saveBtn.textContent = '保存';
+    saveBtn.addEventListener('click', () => commitSelection());
     const footRight = document.createElement('span');
-    footRight.textContent = 'Esc 关闭';
+    footRight.appendChild(saveBtn);
     foot.appendChild(footLeft);
     foot.appendChild(footRight);
     panel.appendChild(foot);
@@ -1198,7 +1224,8 @@
     addHint('「目录」选中的文件夹就是推送目标：不勾「作者名为文件夹」时素材直接进这个文件夹，勾了则在它下面按作者名找/建子文件夹。想按平台分开就选到对应平台的文件夹（如「图片/小红书」），脚本不会再自动猜测平台。');
 
     const switchRow = document.createElement('div');
-    switchRow.className = 'xhs-eagle-row';
+    // 勾选项竖排一行一个：原来复用 .xhs-eagle-row 的 flex-wrap 会挤成一行再折行，看着像错行
+    switchRow.className = 'xhs-eagle-checks';
     const makeCheck = (labelText, checked, onToggle) => {
       const wrap = document.createElement('label');
       wrap.className = 'xhs-eagle-check';

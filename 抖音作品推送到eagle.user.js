@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.1.2
+// @version         3.2.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -1494,7 +1494,8 @@ return (${body})`
       columnGap: '14px'
     }),
     item: eaglePickerCss({
-      display: 'block',
+      display: 'flex',
+      alignItems: 'center',
       padding: '5px 8px',
       marginBottom: '2px',
       borderRadius: '6px',
@@ -1506,6 +1507,42 @@ return (${body})`
       breakInside: 'avoid',
       '&:hover': {
         background: 'rgba(255,255,255,0.08)'
+      }
+    }),
+    caret: eaglePickerCss({
+      flexShrink: 0,
+      width: '14px',
+      fontSize: '11px',
+      lineHeight: '1',
+      textAlign: 'center',
+      color: 'rgba(255,255,255,0.42)',
+      borderRadius: '3px',
+      '&:hover': {
+        color: '#fff',
+        background: 'rgba(255,255,255,0.14)'
+      }
+    }),
+    caretEmpty: eaglePickerCss({
+      cursor: 'default'
+    }),
+    itemLabel: eaglePickerCss({
+      flex: '1 1 auto',
+      minWidth: '0',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis'
+    }),
+    flat: eaglePickerCss({
+      flexShrink: 0,
+      padding: '3px 8px',
+      border: '1px solid rgba(255,255,255,0.18)',
+      borderRadius: '5px',
+      background: 'transparent',
+      color: 'rgba(255,255,255,0.7)',
+      fontSize: '11px',
+      cursor: 'pointer',
+      '&:hover': {
+        background: 'rgba(255,255,255,0.1)',
+        color: '#fff'
       }
     }),
     itemActive: eaglePickerCss({
@@ -1545,10 +1582,20 @@ return (${body})`
     const [keyword, setKeyword] = useState('');
     const [manual, setManual] = useState('');
     const [folders, setFolders] = useState([]);
+    // 折叠状态：存「被收起」的文件夹 id；默认只留一级，深层的靠搜索直接定位
+    const [collapsedFolders, setCollapsedFolders] = useState(() => new Set());
     const [tags, setTags] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const isFolder = mode === 'folder';
+    // 默认折叠规则：有子级且不在根层的夹收起来；根层保持展开
+    function collectCollapsed(nodes, depth = 0, out = new Set()) {
+      (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+        if (depth >= 1 && Array.isArray(node.children) && node.children.length > 0) out.add(node.id);
+        collectCollapsed(node.children, depth + 1, out);
+      });
+      return out;
+    }
     // 弹层内维护自己的选中状态：手动新增的标签要能立刻在列表里看到
     const [localTags, setLocalTags] = useState(Array.isArray(selectedTags) ? selectedTags : []);
     const [localFolderId, setLocalFolderId] = useState(selectedFolderId || '');
@@ -1575,6 +1622,7 @@ return (${body})`
         .then((result) => {
           if (!alive) return;
           setFolders(result[0]);
+          setCollapsedFolders(collectCollapsed(result[0]));
           setTags(result[1]);
           setError('');
         })
@@ -1598,14 +1646,17 @@ return (${body})`
       document.addEventListener('keydown', onKeyDown, true);
       return () => document.removeEventListener('keydown', onKeyDown, true);
     }, []);
-    const flatten = (nodes, depth = 0, out = []) => {
+    // 搜索用：摊平成「父级 › 自身」的路径行，忽略折叠状态
+    const flattenWithPath = (nodes, depth = 0, parents = [], out = []) => {
       (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+        const chain = parents.concat(node.name || '(未命名)');
         out.push({
           id: node.id,
           name: node.name || '(未命名)',
-          depth
+          depth,
+          path: chain.join(' › ')
         });
-        flatten(node.children, depth + 1, out);
+        flattenWithPath(node.children, depth + 1, chain, out);
       });
       return out;
     };
@@ -1617,8 +1668,26 @@ return (${body})`
       ? mergedTags.filter((name) => name.toLowerCase().includes(keywordTrim))
       : mergedTags;
     const visibleFolders = keywordTrim
-      ? flatten(folders).filter((row) => row.name.toLowerCase().includes(keywordTrim))
-      : flatten(folders);
+      ? flattenWithPath(folders).filter((row) => `${row.name} ${row.path}`.toLowerCase().includes(keywordTrim))
+      : (() => {
+          const out = [];
+          const walk = (nodes, depth) => {
+            (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+              const hasKids = Array.isArray(node.children) && node.children.length > 0;
+              const collapsed = collapsedFolders.has(node.id);
+              out.push({
+                id: node.id,
+                name: node.name || '(未命名)',
+                depth,
+                hasKids,
+                collapsed
+              });
+              if (hasKids && !collapsed) walk(node.children, depth + 1);
+            });
+          };
+          walk(folders, 0);
+          return out;
+        })();
     const addManualTags = () => {
       const parts = String(manual || '')
         .split(EAGLE_PICKER_SPLIT)
@@ -1649,7 +1718,34 @@ return (${body})`
                   paddingLeft: 8 + row.depth * 14 + 'px'
                 },
                 onClick: () => emitFolder(row.id, row.name),
-                children: row.name
+                children: [
+                  jsx(
+                    'span',
+                    {
+                      className:
+                        eaglePickerStyles.caret + (row.hasKids ? '' : ' ' + eaglePickerStyles.caretEmpty),
+                      children: row.hasKids ? (row.collapsed ? '▸' : '▾') : '·',
+                      title: row.hasKids ? (row.collapsed ? '展开子文件夹' : '收起子文件夹') : '',
+                      onClick: (ev) => {
+                        if (!row.hasKids) return;
+                        ev.stopPropagation();
+                        const next = new Set(collapsedFolders);
+                        if (next.has(row.id)) next.delete(row.id);
+                        else next.add(row.id);
+                        setCollapsedFolders(next);
+                      }
+                    },
+                    row.id + '__caret'
+                  ),
+                  jsx(
+                    'span',
+                    {
+                      className: eaglePickerStyles.itemLabel,
+                      children: row.path || row.name
+                    },
+                    row.id + '__label'
+                  )
+                ]
               },
               row.id
             )
@@ -1692,6 +1788,16 @@ return (${body})`
                 onInput: (ev) => setKeyword(ev.target.value),
                 autoFocus: true
               }),
+              isFolder
+                ? jsx('button', {
+                    className: eaglePickerStyles.flat,
+                    type: 'button',
+                    children: collapsedFolders.size > 0 ? '展开全部' : '只留一级',
+                    onClick: () => {
+                      setCollapsedFolders(collapsedFolders.size > 0 ? new Set() : collectCollapsed(folders));
+                    }
+                  })
+                : null,
               jsx('span', {
                 className: eaglePickerStyles.hint,
                 children: isFolder ? '单选' : '可多选'
@@ -1735,7 +1841,7 @@ return (${body})`
             className: eaglePickerStyles.foot,
             children: [
               jsx('span', {
-                children: isFolder ? '点击选择（层级用缩进表示）' : '点击切换；黄字为手动新增的标签'
+                children: isFolder ? '点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级' : '点击切换；黄字为手动新增的标签'
               }),
               jsx('span', {
                 children: 'Esc 关闭'
@@ -2862,7 +2968,7 @@ return (${body})`
                       })
                   }),
                   jsx('span', {
-                    children: '作者名为文件夹（在目标文件夹的平台子文件夹下按作者名建子文件夹）'
+                    children: '作者名为文件夹（在目标文件夹下按作者名建子文件夹）'
                   })
                 ]
               })
@@ -3463,8 +3569,6 @@ return (${body})`
       this.folderTreeAt = 0;
       // 每个推送批次开头强制重拉一次文件夹树（见 resolveAuthorFolder）
       this._authorFolderBatchKey = '';
-      // 「平台子文件夹没找到」只提示一次
-      this._platformFolderWarned = false;
       this.tagNames = null;
       this.lookupCache = new Map();
     }
@@ -3741,72 +3845,18 @@ return (${body})`
       return id;
     }
     /**
-     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
+     * 解析「作者名」对应的文件夹 id：在目标文件夹 A 的直接子级里按名字找，
+     * 找到复用；找不到就在 A 下新建。A 为空（库根目录）时在根的下一层找/建。
+     * 返回空串表示作者名本身不可用。
      */
-    findFolderEntry(tree, id) {
-      const target = String(id || '');
-      if (!target) return null;
-      const walk = (list, chain) => {
-        for (const node of Array.isArray(list) ? list : []) {
-          const nextChain = chain.concat(node);
-          if (node.id === target) return nextChain;
-          const hit = walk(node.children, nextChain);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      const chain = walk(tree, []);
-      if (!Array.isArray(chain) || chain.length === 0) return null;
-      return { node: chain[chain.length - 1], chain };
-    }
-
-    /**
-     * 作者夹的父级：在目标文件夹（config.folder_id）下找平台子文件夹（默认「抖音」）。
-     * - 目标文件夹本身就是平台夹时直接用，避免建出「图片/抖音/抖音/作者」。
-     * - 找不到平台夹就回退目标文件夹本身，不自动创建：自动建夹会掩盖
-     *   「目录选错了」这类配置错误。
-     */
-    resolvePlatformFolderId(tree, baseId, platformName) {
-      const want = EagleClient.safeFolderName(platformName || '抖音');
-      const base = String(baseId || '');
-      if (!base) return base;
-      const entry = this.findFolderEntry(tree, base);
-      if (!entry) return base;
-      if (String(entry.node.name || '').trim() === want) return base;
-      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级，
-      // 目录选成「图片」「图片/微博」「图片/微博/作者」时都能回到「抖音」。
-      const scopes = [];
-      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
-      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
-      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
-      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
-        scopes.push(entry.chain[i].children);
-      }
-      scopes.push(entry.node.children);
-      for (const scope of scopes) {
-        const child = (Array.isArray(scope) ? scope : [])
-          .find((node) => String(node.name || '').trim() === want);
-        if (child && child.id) return child.id;
-      }
-      if (!this._platformFolderWarned) {
-        this._platformFolderWarned = true;
-        console.warn(
-          `[dy-dl] 没在「${entry.node.name || '目标文件夹'}」附近找到「${want}」文件夹，素材会直接放进目录所选的文件夹`
-        );
-      }
-      return base;
-    }
-    /**
-     * 解析「作者名」对应的文件夹 id：优先用已有同名文件夹，没有就在
-     * 平台子文件夹（parentId 下的「抖音」）下创建；返回空串表示无法定位。
-     */
-    async resolveAuthorFolder(authorName, parentId = '', batchKey = '', platformName = '抖音') {
+    async resolveAuthorFolder(authorName, parentId = '', batchKey = '') {
       const safe = EagleClient.safeFolderName(authorName);
       if (!safe) return '';
       const lookup = (tree) => {
-        const scopedParent = this.resolvePlatformFolderId(tree, parentId, platformName);
+        const scopedParent = String(parentId || '');
         const parentNode = scopedParent ? EagleClient.findFolderById(tree, scopedParent) : null;
-        const scope = parentNode ? parentNode.children : tree;
+        // 目标文件夹已被删掉时退回根层，避免建出孤儿夹
+        const scope = scopedParent ? (parentNode ? parentNode.children : []) : tree;
         return { scopedParent, found: EagleClient.findFolderByName(scope, safe) };
       };
       // 每换一个推送批次就重新拉一次树：用户可能在两次推送之间改名 / 删了文件夹，
@@ -4034,26 +4084,11 @@ return (${body})`
           const authorFolderId = await client.resolveAuthorFolder(
             authorName,
             config.folder_id || '',
-            options._dyBatchId || '',
-            '抖音'
+            options._dyBatchId || ''
           );
           if (authorFolderId) folders = [authorFolderId];
         } catch (err) {
           console.warn('[dy-dl] 作者文件夹定位失败，回退到原目标文件夹', err);
-        }
-      } else {
-        // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
-        // 上级夹，目录选成「图片/微博」时抖音素材就串到微博里了。
-        try {
-          const tree = await client.getFolders();
-          const platformId = client.resolvePlatformFolderId(
-            tree,
-            config.folder_id || '',
-            '抖音'
-          );
-          if (platformId) folders = [platformId];
-        } catch (err) {
-          console.warn('[dy-dl] 平台文件夹定位失败，回退到原目标文件夹', err);
         }
       }
       const annotation = Downloader.buildEagleAnnotation(media, {
@@ -9298,15 +9333,10 @@ return (${body})`
       since: dbBlockedAt || 0
     }),
     /** 调试用：查「作者名 → 文件夹 id」的解析结果（排查推送掉进「未分类」） */
-    resolveAuthorFolder: (name, parentId = '', batchKey = '', platformName) =>
+    resolveAuthorFolder: (name, parentId = '', batchKey = '') =>
       getEagleClient({
         baseURL: Config.global.features.downloader_config?.eagle?.base_url
-      }).resolveAuthorFolder(
-        name,
-        parentId,
-        batchKey,
-        platformName || '抖音'
-      ),
+      }).resolveAuthorFolder(name, parentId, batchKey),
     /** 调试用：查当前详情页解析到的作品（排查「推送成上一个作品」） */
     resolveCurrentMedia: (timeout) => mediaHandler.resolve_current_media(timeout),
     currentMedia: () => mediaHandler.current_media,

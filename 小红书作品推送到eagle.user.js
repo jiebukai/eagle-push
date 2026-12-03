@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.2
+// @version      1.3.0
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -79,8 +79,6 @@
   const config = Object.assign({}, DEFAULT_CONFIG, GM_getValue(CONFIG_KEY, {}) || {});
   // 旧版本存过 sendReferer 开关，现在补请求头是恒开能力，清掉残留键
   delete config.sendReferer;
-  // 平台夹名曾是可配置项，容易被误填成「图片」这类上级目录名；现已固定为站点名，清掉残留
-  delete config.platformFolderName;
   const saveConfig = () => GM_setValue(CONFIG_KEY, config);
   if (!Array.isArray(config.tags)) config.tags = [];
   if (!Array.isArray(config.filenameFields) || config.filenameFields.length === 0) {
@@ -101,14 +99,6 @@
       .trim();
     return text.length > max ? text.slice(0, max).trim() : text;
   };
-
-  // 各平台在 Eagle 里的默认子文件夹名。目录选「图片」这类总目录时，
-  // 作者夹会建在「图片/小红书」下，避免抖音、微博的同名作者被合并到一起。
-  const PLATFORM_FOLDER_FALLBACK = { xiaohongshu: '小红书', rednote: '小红书' };
-  // 平台夹名固定为站点名：这个脚本只服务小红书，做成可配置项只会让用户把它
-  // 误填成「图片」这类上级目录名（目标夹自身同名会被判成平台夹，素材直接落进
-  // 图片，作者夹和抖音/微博的平台夹同级）。
-  const platformFolderName = () => sanitizeName(PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书', 60);
 
   const formatTime = (value) => {
     const ts = Number(value);
@@ -411,7 +401,6 @@
     tagNamesAt: 0,
     lookupCache: new Map(),
     batchKey: '',
-    platformFolderWarned: false,
 
     request(path, method, data) {
       return new Promise((resolve, reject) => {
@@ -600,26 +589,6 @@
       return null;
     },
 
-    /**
-     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
-     */
-    findFolderEntry(tree, id) {
-      const target = String(id || '');
-      if (!target) return null;
-      const walk = (list, chain) => {
-        for (const node of Array.isArray(list) ? list : []) {
-          const nextChain = chain.concat(node);
-          if (node.id === target) return nextChain;
-          const hit = walk(node.children, nextChain);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      const chain = walk(tree, []);
-      if (!Array.isArray(chain) || chain.length === 0) return null;
-      return { node: chain[chain.length - 1], chain };
-    },
-
     /** 在给定层级里按名字找文件夹 */
     findFolderByName(nodes, name) {
       const target = String(name || '').trim();
@@ -656,45 +625,9 @@
     },
 
     /**
-     * 解析「作者文件夹」的父级：在目标文件夹（config.folderId）下找平台子文件夹
-     * （默认「小红书」，可在设置里改名）。
-     * - 目标文件夹本身就是平台夹（名字等于平台名）时直接用它，避免建出
-     *   「图片/小红书/小红书/作者」这种二次下探。
-     * - 找不到平台夹就回退到目标文件夹本身，不自动创建——自动建夹会掩盖
-     *   「目录选错了」这类配置错误，用户还以为已经在按平台分。
-     */
-    resolvePlatformFolderId(tree) {
-      const want = platformFolderName();
-      const base = config.folderId || '';
-      if (!base) return base;
-      const entry = this.findFolderEntry(tree, base);
-      if (!entry) return base;
-      if (String(entry.node.name || '').trim() === want) return base;
-      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级。
-      // 这样目录选成「图片」「图片/抖音」「图片/抖音/作者」时都能回到「小红书」。
-      const scopes = [];
-      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
-      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
-      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
-      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
-        scopes.push(entry.chain[i].children);
-      }
-      scopes.push(entry.node.children);
-      for (const scope of scopes) {
-        const child = (Array.isArray(scope) ? scope : [])
-          .find((node) => String(node.name || '').trim() === want);
-        if (child && child.id) return child.id;
-      }
-      if (!this.platformFolderWarned) {
-        this.platformFolderWarned = true;
-        showToast(`⚠️ 没在「${entry.node.name || '目标文件夹'}」附近找到「${want}」文件夹，素材会直接放进目录所选的文件夹`, 6000);
-      }
-      return base;
-    },
-
-    /**
-     * 解析「作者名」对应的文件夹 id：优先用已存在的同名文件夹，没有就在
-     * 平台子文件夹（或目标文件夹/根目录）下创建一个。
+     * 解析「作者名」对应的文件夹 id：在「目录」所选的目标文件夹 A 的直接子级里
+     * 按名字找，找到就复用；找不到才在 A 下新建。
+     * 「目录」留空（库根目录）时在根的下一层找/建。
      * batchKey 变化（新的一次推送）时强制重拉一次树，避免 Eagle 里刚改过名字
      * 或删掉文件夹后，脚本还拿着旧 id 把素材推进「未分类」。
      */
@@ -708,9 +641,10 @@
         this.folderTreeAt = 0;
       }
       const locate = async (tree) => {
-        const parentId = this.resolvePlatformFolderId(tree);
+        const parentId = String(config.folderId || '');
         const parentNode = parentId ? this.findFolderById(tree, parentId) : null;
-        const scope = parentNode ? parentNode.children : tree;
+        // 目标文件夹已被删掉时 findFolderById 返回 null：此时退回根层，避免建出孤儿夹
+        const scope = parentId ? (parentNode ? parentNode.children : []) : tree;
         return { parentId, found: this.findFolderByName(scope, safe) };
       };
       let hit = await locate(await this.getFolders());
@@ -850,7 +784,13 @@
 .xhs-eagle-panel-hint{flex-shrink:0;font-size:12px;color:rgba(255,255,255,0.5);}
 .xhs-eagle-list{flex-grow:1;min-height:140px;overflow-y:auto;padding:10px 14px;}
 .xhs-eagle-list-two{column-count:2;column-gap:14px;}
-.xhs-eagle-item{display:block;padding:5px 8px;margin-bottom:2px;border-radius:6px;color:rgba(255,255,255,0.85);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;break-inside:avoid;}
+.xhs-eagle-item{display:flex;align-items:center;padding:5px 8px;margin-bottom:2px;border-radius:6px;color:rgba(255,255,255,0.85);cursor:pointer;white-space:nowrap;overflow:hidden;break-inside:avoid;}
+.xhs-eagle-caret{flex:0 0 14px;width:14px;font-size:11px;line-height:1;text-align:center;color:rgba(255,255,255,0.42);border-radius:3px;}
+.xhs-eagle-caret:hover{color:#fff;background:rgba(255,255,255,0.14);}
+.xhs-eagle-caret-empty{cursor:default;}
+.xhs-eagle-item-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;}
+.xhs-eagle-flat{flex-shrink:0;margin-right:8px;padding:3px 8px;border:1px solid rgba(255,255,255,0.18);border-radius:5px;background:transparent;color:rgba(255,255,255,0.7);font-size:11px;cursor:pointer;}
+.xhs-eagle-flat:hover{background:rgba(255,255,255,0.1);color:#fff;}
 .xhs-eagle-item:hover{background:rgba(255,255,255,0.08);}
 .xhs-eagle-item-active{background:rgba(64,150,255,0.28);color:#fff;}
 .xhs-eagle-item-manual{color:#ffd79a;}
@@ -908,11 +848,16 @@
   // ║ 7. 目录 / 标签选择弹层                                      ║
   // ╚════════════════════════════════════════════════════════════╝
 
-  const flattenFolders = (nodes, depth, out) => {
+  /**
+   * 摊平成「父级 › 自身」的完整路径行，只给搜索用：搜索必须忽略折叠状态，
+   * 否则用户收起来的分支里明明有目标夹却搜不到。
+   */
+  const flattenFoldersWithPath = (nodes, depth, parents, out) => {
     const list = out || [];
     (Array.isArray(nodes) ? nodes : []).forEach((node) => {
-      list.push({ id: node.id, name: node.name || '(未命名)', depth: depth || 0 });
-      flattenFolders(node.children, (depth || 0) + 1, list);
+      const chain = (parents || []).concat(node.name || '(未命名)');
+      list.push({ id: node.id, name: node.name || '(未命名)', depth: depth || 0, path: chain.join(' › ') });
+      flattenFoldersWithPath(node.children, (depth || 0) + 1, chain, list);
     });
     return list;
   };
@@ -955,6 +900,8 @@
     let localTags = Array.isArray(config.tags) ? [...config.tags] : [];
     let localFolderId = String(config.folderId || '');
     let keyword = '';
+    // 折叠状态：存「被收起」的文件夹 id。默认只留一级，深层靠搜索直接定位。
+    const collapsedFolders = new Set();
     let folders = [];
     let tags = [];
     let loading = true;
@@ -978,6 +925,14 @@
     hint.className = 'xhs-eagle-panel-hint';
     hint.textContent = isFolder ? '单选' : '可多选';
     head.appendChild(search);
+    let expandBtn = null;
+    if (isFolder) {
+      expandBtn = document.createElement('button');
+      expandBtn.type = 'button';
+      expandBtn.className = 'xhs-eagle-flat';
+      expandBtn.textContent = '展开全部';
+      head.appendChild(expandBtn);
+    }
     head.appendChild(hint);
     panel.appendChild(head);
 
@@ -996,7 +951,7 @@
     const foot = document.createElement('div');
     foot.className = 'xhs-eagle-foot';
     const footLeft = document.createElement('span');
-    footLeft.textContent = isFolder ? '点击选择（层级用缩进表示）' : '点击切换；黄字为手动新增的标签';
+    footLeft.textContent = isFolder ? '点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级' : '点击切换；黄字为手动新增的标签';
     const footRight = document.createElement('span');
     footRight.textContent = 'Esc 关闭';
     foot.appendChild(footLeft);
@@ -1020,13 +975,26 @@
         return;
       }
       const keywordTrim = keyword.trim().toLowerCase();
+      if (expandBtn) expandBtn.textContent = collapsedFolders.size > 0 ? '展开全部' : '只留一级';
       let rows = [];
       if (isFolder) {
         rows.push({ id: '', name: '（库根目录）', depth: 0 });
-        const all = flattenFolders(folders, 0, []);
-        all.forEach((row) => {
-          if (!keywordTrim || row.name.toLowerCase().includes(keywordTrim)) rows.push(row);
-        });
+        if (keywordTrim) {
+          // 搜索态：忽略折叠，改用路径行
+          flattenFoldersWithPath(folders, 0, []).forEach((row) => {
+            if (`${row.name} ${row.path}`.toLowerCase().includes(keywordTrim)) rows.push(row);
+          });
+        } else {
+          const walk = (nodes, depth) => {
+            (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+              const hasKids = Array.isArray(node.children) && node.children.length > 0;
+              const collapsed = collapsedFolders.has(node.id);
+              rows.push({ id: node.id, name: node.name || '(未命名)', depth, hasKids, collapsed });
+              if (hasKids && !collapsed) walk(node.children, depth + 1);
+            });
+          };
+          walk(folders, 0);
+        }
       } else {
         const manualTags = localTags.filter((name) => !tags.includes(name));
         const merged = manualTags.concat(tags);
@@ -1046,7 +1014,28 @@
         const manual = !isFolder && !tags.includes(row.name);
         item.className = 'xhs-eagle-item' + (active ? ' xhs-eagle-item-active' : '') + (manual ? ' xhs-eagle-item-manual' : '');
         if (isFolder && row.depth > 0) item.style.paddingLeft = 8 + row.depth * 14 + 'px';
-        item.textContent = row.name;
+        if (isFolder && row.id) {
+          const caret = document.createElement('span');
+          if (row.hasKids) {
+            caret.className = 'xhs-eagle-caret';
+            caret.textContent = row.collapsed ? '▸' : '▾';
+            caret.title = row.collapsed ? '展开子文件夹' : '收起子文件夹';
+            caret.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              if (collapsedFolders.has(row.id)) collapsedFolders.delete(row.id);
+              else collapsedFolders.add(row.id);
+              render();
+            });
+          } else {
+            caret.className = 'xhs-eagle-caret xhs-eagle-caret-empty';
+            caret.textContent = '·';
+          }
+          item.appendChild(caret);
+        }
+        const label = document.createElement('span');
+        label.className = 'xhs-eagle-item-label';
+        label.textContent = row.path || row.name;
+        item.appendChild(label);
         item.addEventListener('click', () => {
           if (isFolder) {
             emitFolder(row.id, row.id ? row.name : '');
@@ -1061,6 +1050,25 @@
         list.appendChild(item);
       });
     };
+
+    const resetCollapsed = () => {
+      // 默认只留一级：有子级且不在根层的夹都收起来
+      collapsedFolders.clear();
+      const walk = (nodes, depth) => {
+        (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+          if (depth >= 1 && Array.isArray(node.children) && node.children.length > 0) collapsedFolders.add(node.id);
+          walk(node.children, depth + 1);
+        });
+      };
+      walk(folders, 0);
+    };
+    if (expandBtn) {
+      expandBtn.addEventListener('click', () => {
+        if (collapsedFolders.size > 0) collapsedFolders.clear();
+        else resetCollapsed();
+        render();
+      });
+    }
 
     search.addEventListener('input', () => {
       keyword = search.value;
@@ -1090,6 +1098,7 @@
         tags = result[1];
         loading = false;
         loadError = '';
+        resetCollapsed();
         render();
       })
       .catch((err) => {
@@ -1186,7 +1195,7 @@
     downloadShortcut.placeholder = 'M / Ctrl+Shift+M';
     addField('下载快捷键', downloadShortcut);
 
-    addHint(`「目录」建议选到「图片」这类总目录：素材会落在它下面的「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」子文件夹里，勾选「作者名为文件夹」时作者夹再建在「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」下面，不会和抖音、微博的同名作者串到同一个夹。找不到「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」时会直接放进目录所选的文件夹。`);
+    addHint('「目录」选中的文件夹就是推送目标：不勾「作者名为文件夹」时素材直接进这个文件夹，勾了则在它下面按作者名找/建子文件夹。想按平台分开就选到对应平台的文件夹（如「图片/小红书」），脚本不会再自动猜测平台。');
 
     const switchRow = document.createElement('div');
     switchRow.className = 'xhs-eagle-row';
@@ -1421,7 +1430,7 @@
       if (config.authorAsTag && author && !pushTags.includes(author)) pushTags.push(author);
       addKV('将写入标签', pushTags.length > 0 ? pushTags.join('、') : '无（素材不带标签）');
       addKV('目标文件夹', config.authorAsFolder
-        ? `${sanitizeName(author, 60) || '作者名'}${config.folderName ? `（在 ${config.folderName}/${platformFolderName()} 下）` : `（在根目录/${platformFolderName()} 下）`}`
+        ? `${sanitizeName(author, 60) || '作者名'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
         : (config.folderName || '根目录'));
 
       addSection(`媒体直链（${mediaDetails.length} 条）`);
@@ -1544,6 +1553,7 @@
       if (author && !tags.includes(author)) tags.push(author);
     }
     const batchId = `xhs:${getNoteId(note)}:${Date.now()}`;
+    // 「目录」选什么就推到什么：不勾作者夹时直接进 A，勾了则在 A 下找/建作者夹
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
       try {
@@ -1552,14 +1562,6 @@
       } catch (err) {
         // 定位异常不能把整批推送打断：退回目录所选的文件夹，至少素材还能进库
         console.warn('[xhs-eagle] 作者文件夹定位失败，回退到原目标文件夹', err);
-      }
-    } else if (config.folderId) {
-      // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
-      // 上级夹，目录选成「图片/抖音」时小红书素材就串到抖音里了。
-      try {
-        targetFolderId = eagle.resolvePlatformFolderId(await eagle.getFolders()) || targetFolderId;
-      } catch (err) {
-        console.warn('[xhs-eagle] 平台文件夹定位失败，回退到原目标文件夹', err);
       }
     }
     const folders = targetFolderId ? [targetFolderId] : [];
@@ -1739,8 +1741,8 @@
 
   const eagleTargetLabel = () => {
     const base = config.folderName || (config.folderId ? '(已选文件夹)' : '根目录');
-    // 勾了「作者名为文件夹」时把平台层带出来，免得用户以为还推在老位置
-    const folder = config.authorAsFolder ? `${base}/${platformFolderName()}/作者名` : base;
+    // 勾了「作者名为文件夹」时把作者层带出来，免得用户以为还推在老位置
+    const folder = config.authorAsFolder ? `${base}/作者名` : base;
     const tagCount = Array.isArray(config.tags) ? config.tags.length : 0;
     return `${folder} · ${tagCount > 0 ? `${tagCount} 个标签` : '无标签'}`;
   };

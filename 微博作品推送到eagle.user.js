@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            微博作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         1.1.2
+// @version         1.2.0
 // @description     把微博作品（图集 / 视频 / 动图）推送到 Eagle 素材库：可选目标文件夹与标签、可按作者名归类、支持快捷键与当前页批量推送、自动跳过已推送过的素材
 // @author          jiebukai
 // @match           https://weibo.com/*
@@ -151,16 +151,12 @@
   function loadCfg() {
     const saved = gmGet(CFG_KEY, {}) || {};
     const merged = Object.assign({}, DEFAULT_CFG, saved);
-    // 平台夹名曾是可配置项，容易被误填成「图片」这类上级目录名；现已固定为「微博」
-    delete merged.platform_folder_name;
     if (!Array.isArray(merged.tags)) merged.tags = [];
     return merged;
   }
 
   let cfg = loadCfg();
 
-  // 「平台子文件夹没找到」只提示一次，避免每条微博都弹
-  let platformFolderWarned = false;
 
   function saveCfg() {
     gmSet(CFG_KEY, cfg);
@@ -751,6 +747,17 @@
       return this.folderTree;
     }
 
+    /** 摊平成「父级 › 自身」的路径行，只给选择器搜索用（搜索必须忽略折叠状态） */
+    static flattenFoldersWithPath(nodes, depth, parents, out) {
+      const acc = out || [];
+      (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+        const chain = (parents || []).concat(node.name || "（未命名）");
+        acc.push({ id: node.id, name: node.name || "（未命名）", depth: depth || 0, path: chain.join(" › ") });
+        EagleClient.flattenFoldersWithPath(node.children, (depth || 0) + 1, chain, acc);
+      });
+      return acc;
+    }
+
     static flattenFolders(nodes, depth, out) {
       const acc = out || [];
       (Array.isArray(nodes) ? nodes : []).forEach((node) => {
@@ -772,26 +779,6 @@
         if (found) return found;
       }
       return null;
-    }
-
-    /**
-     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
-     */
-    findFolderEntry(nodes, id) {
-      const target = String(id || '');
-      if (!target) return null;
-      const walk = (list, chain) => {
-        for (const node of Array.isArray(list) ? list : []) {
-          const nextChain = chain.concat(node);
-          if (node.id === target) return nextChain;
-          const hit = walk(node.children, nextChain);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      const chain = walk(nodes, []);
-      if (!Array.isArray(chain) || chain.length === 0) return null;
-      return { node: chain[chain.length - 1], chain };
     }
 
     static findFolderByName(nodes, name) {
@@ -866,51 +853,20 @@
     }
 
     /**
-     * 作者夹的父级：在目标文件夹（cfg.folder_id）下找平台子文件夹（默认「微博」）。
-     * - 目标文件夹本身就是平台夹时直接用，避免建出「图片/微博/微博/作者」。
-     * - 找不到平台夹就回退目标文件夹本身，不自动创建：自动建夹会掩盖
-     *   「目录选错了」这类配置错误。
+     * 作者名 → 文件夹 id：在目标文件夹 A 的直接子级里按名字找，找到复用；
+     * 找不到就在 A 下新建。A 为空（库根目录）时在根的下一层找/建。
      */
-    static resolvePlatformFolderId(tree, baseId) {
-      const want = EagleClient.safeFolderName("微博");
-      const base = String(baseId || "");
-      if (!base) return base;
-      const entry = EagleClient.findFolderEntry(tree, base);
-      if (!entry) return base;
-      if (String(entry.node.name || "").trim() === want) return base;
-      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级，
-      // 目录选成「图片」「图片/抖音」「图片/抖音/作者」时都能回到「微博」。
-      const scopes = [];
-      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
-      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
-      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
-      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
-        scopes.push(entry.chain[i].children);
-      }
-      scopes.push(entry.node.children);
-      for (let s = 0; s < scopes.length; s += 1) {
-        const scope = Array.isArray(scopes[s]) ? scopes[s] : [];
-        const child = scope.find((node) => String(node.name || "").trim() === want);
-        if (child && child.id) return child.id;
-      }
-      if (!platformFolderWarned) {
-        platformFolderWarned = true;
-        toast("⚠️ 没在「" + (entry.node.name || "目标文件夹") + "」附近找到「" + want + "」文件夹，素材会直接放进目录所选的文件夹", 6000);
-      }
-      return base;
-    }
-
-    /** 作者名 → 文件夹 id：优先复用现有同名文件夹，没有就在平台子文件夹下建 */
     async resolveAuthorFolder(authorName, parentId) {
       const safe = EagleClient.safeFolderName(authorName);
       if (!safe) return "";
       const tree = await this.getFolders();
-      const scopedParent = EagleClient.resolvePlatformFolderId(tree, parentId);
-      const parentNode = scopedParent ? EagleClient.findFolderById(tree, scopedParent) : null;
-      const scope = parentNode ? parentNode.children : tree;
+      const scopeParent = String(parentId || "");
+      const parentNode = scopeParent ? EagleClient.findFolderById(tree, scopeParent) : null;
+      // 目标文件夹已被删掉时退回根层，避免建出孤儿夹
+      const scope = scopeParent ? (parentNode ? parentNode.children : []) : tree;
       const found = EagleClient.findFolderByName(scope, safe);
       if (found && found.id) return found.id;
-      return await this.createFolder(safe, scopedParent);
+      return await this.createFolder(safe, scopeParent);
     }
 
     static normalizeUrl(url) {
@@ -1000,16 +956,6 @@
         }
       } catch (err) {
         warn("作者文件夹定位失败，回退到原目标文件夹", err);
-      }
-    } else {
-      // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
-      // 上级夹，目录选成「图片/抖音」时微博素材就串到抖音里了。
-      try {
-        const tree = await client.getFolders();
-        const platformId = EagleClient.resolvePlatformFolderId(tree, cfg.folder_id || "");
-        if (platformId) folders = [platformId];
-      } catch (err) {
-        warn("平台文件夹定位失败，回退到原目标文件夹", err);
       }
     }
     if (folders.length === 0) log("目标文件夹：库根目录（未选择文件夹）");
@@ -1163,7 +1109,13 @@
       "." + NS + "-pickHint{flex:0 0 auto;color:#8a8a94;font-size:12px}",
       "." + NS + "-pickBody{max-height:46vh;overflow:auto;padding:6px}",
       "." + NS + "-pickTwoCol{column-count:2;column-gap:6px}",
-      "." + NS + "-pickItem{padding:6px 8px;border-radius:6px;cursor:pointer;word-break:break-all;break-inside:avoid;color:#dcdce2}",
+      "." + NS + "-pickItem{display:flex;align-items:center;padding:6px 8px;border-radius:6px;cursor:pointer;word-break:break-all;break-inside:avoid;color:#dcdce2}",
+      "." + NS + "-pickCaret{flex:0 0 14px;width:14px;font-size:11px;text-align:center;color:#7b7b86;border-radius:3px}",
+      "." + NS + "-pickCaret:hover{color:#fff;background:#3d3d46}",
+      "." + NS + "-pickCaretEmpty{cursor:default}",
+      "." + NS + "-pickItemLabel{flex:1 1 auto;min-width:0}",
+      "." + NS + "-pickFlat{flex:0 0 auto;margin-right:8px;padding:3px 8px;border:1px solid #3d3d46;border-radius:5px;background:transparent;color:#b3b3bd;font-size:11px;cursor:pointer}",
+      "." + NS + "-pickFlat:hover{background:#33333a;color:#fff}",
       "." + NS + "-pickItem:hover{background:#33333a}",
       "." + NS + "-pickItemOn{background:#4a3418;color:#ffab4d;font-weight:600}",
       "." + NS + "-pickManual{margin:0 12px 8px;padding:6px 10px;border:1px solid #3a3a42;border-radius:8px;background:#2e2e35;color:#e8e8ea;font-size:12px;outline:none}",
@@ -1613,12 +1565,38 @@
     let loading = true;
     let errorText = "";
     let folders = [];
+    let folderTreeNodes = [];
+    // 折叠状态：存「被收起」的文件夹 id，默认只留一级
+    const collapsedFolders = new Set();
     let tags = [];
     let pickedFolderId = opts.selectedFolderId || "";
     let pickedTags = Array.isArray(opts.selectedTags) ? opts.selectedTags.slice() : [];
     let folderNames = {};
 
     const search = h("input", { class: NS + "-pickSearch", type: "text", placeholder: isFolder ? "搜索文件夹…" : "搜索标签…" });
+    let expandBtn = null;
+    const resetCollapsed = () => {
+      collapsedFolders.clear();
+      const walk = (nodes, depth) => {
+        (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+          if (depth >= 1 && Array.isArray(node.children) && node.children.length > 0) collapsedFolders.add(node.id);
+          walk(node.children, depth + 1);
+        });
+      };
+      walk(folderTreeNodes, 0);
+    };
+    if (isFolder) {
+      expandBtn = h("button", {
+        class: NS + "-pickFlat",
+        text: "展开全部",
+        type: "button",
+        onclick: () => {
+          if (collapsedFolders.size > 0) collapsedFolders.clear();
+          else resetCollapsed();
+          render();
+        }
+      });
+    }
     const body = h("div", { class: NS + "-pickBody" + (isFolder ? "" : " " + NS + "-pickTwoCol") });
     const manualInput = isFolder ? null : h("input", { class: NS + "-pickManual", type: "text", placeholder: "手动输入标签，逗号分隔，回车添加" });
     const emit = () => {
@@ -1627,6 +1605,7 @@
       else opts.onChange({ tags: pickedTags.slice() });
     };
     const render = () => {
+      if (expandBtn) expandBtn.textContent = collapsedFolders.size > 0 ? "展开全部" : "只留一级";
       body.textContent = "";
       if (loading) { body.appendChild(h("div", { class: NS + "-pickState", text: "正在读取 Eagle…" })); return; }
       if (errorText) { body.appendChild(h("div", { class: NS + "-pickState", text: "读取失败：" + errorText })); return; }
@@ -1640,15 +1619,46 @@
             onclick: () => { pickedFolderId = ""; render(); emit(); }
           }, "（库根目录）"));
         }
-        folders.forEach((folder) => {
-          if (!matchesQuery(folder.name, q)) return;
-          shown += 1;
-          body.appendChild(h("div", {
-            class: NS + "-pickItem" + (pickedFolderId === folder.id ? " " + NS + "-pickItemOn" : ""),
-            style: { paddingLeft: (8 + folder.depth * 14) + "px" },
-            onclick: () => { pickedFolderId = folder.id; render(); emit(); }
-          }, folder.name));
-        });
+        if (q) {
+          // 搜索态：忽略折叠，路径行直接定位深层夹
+          EagleClient.flattenFoldersWithPath(folderTreeNodes, 0, []).forEach((row) => {
+            if (!matchesQuery(row.name + " " + row.path, q)) return;
+            shown += 1;
+            body.appendChild(h("div", {
+              class: NS + "-pickItem" + (pickedFolderId === row.id ? " " + NS + "-pickItemOn" : ""),
+              onclick: () => { pickedFolderId = row.id; render(); emit(); }
+            }, row.path));
+          });
+        } else {
+          const walkTree = (nodes, depth) => {
+            (Array.isArray(nodes) ? nodes : []).forEach((node) => {
+              const hasKids = Array.isArray(node.children) && node.children.length > 0;
+              const collapsed = collapsedFolders.has(node.id);
+              shown += 1;
+              body.appendChild(h("div", {
+                class: NS + "-pickItem" + (pickedFolderId === node.id ? " " + NS + "-pickItemOn" : ""),
+                style: { paddingLeft: (8 + depth * 14) + "px" },
+                onclick: () => { pickedFolderId = node.id; render(); emit(); }
+              }, [
+                h("span", {
+                  class: NS + "-pickCaret" + (hasKids ? "" : " " + NS + "-pickCaretEmpty"),
+                  text: hasKids ? (collapsed ? "▸" : "▾") : "·",
+                  title: hasKids ? (collapsed ? "展开子文件夹" : "收起子文件夹") : "",
+                  onclick: (ev) => {
+                    if (!hasKids) return;
+                    ev.stopPropagation();
+                    if (collapsedFolders.has(node.id)) collapsedFolders.delete(node.id);
+                    else collapsedFolders.add(node.id);
+                    render();
+                  }
+                }),
+                h("span", { class: NS + "-pickItemLabel", text: node.name || "（未命名）" })
+              ]));
+              if (hasKids && !collapsed) walkTree(node.children, depth + 1);
+            });
+          };
+          walkTree(folderTreeNodes, 0);
+        }
       } else {
         tags.forEach((name) => {
           if (!matchesQuery(name, q)) return;
@@ -1688,12 +1698,13 @@
       h("div", { class: NS + "-picker" }, [
         h("div", { class: NS + "-pickHead" }, [
           search,
+          expandBtn || null,
           h("span", { class: NS + "-pickHint", text: isFolder ? "单选" : "可多选" })
         ]),
         body,
         manualInput,
         h("div", { class: NS + "-pickFoot" }, [
-          h("span", { text: isFolder ? "点击选择（层级用缩进表示）" : "点击切换选中；手动输入的标签也会带上" }),
+          h("span", { text: isFolder ? "点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级" : "点击切换选中；手动输入的标签也会带上" }),
           h("span", { text: "Esc 关闭" })
         ])
       ])
@@ -1712,6 +1723,8 @@
         const client = getEagleClient();
         if (isFolder) {
           const tree = await client.getFolders();
+          folderTreeNodes = tree;
+          resetCollapsed();
           folders = EagleClient.flattenFolders(tree, 0, []);
           folderNames = {};
           folders.forEach((f) => { folderNames[f.id] = f.name; });

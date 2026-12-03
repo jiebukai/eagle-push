@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.2.0
+// @version         3.3.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -1566,10 +1566,38 @@ return (${body})`
     foot: eaglePickerCss({
       display: 'flex',
       justifyContent: 'space-between',
+      alignItems: 'center',
       padding: '0 14px 12px',
       fontSize: '12px',
       color: 'rgba(255,255,255,0.45)',
       flexShrink: 0
+    }),
+    escBtn: eaglePickerCss({
+      flexShrink: 0,
+      padding: '6px 10px',
+      border: '1px solid rgba(255,255,255,0.18)',
+      borderRadius: '6px',
+      background: 'transparent',
+      color: 'rgba(255,255,255,0.7)',
+      fontSize: '11px',
+      cursor: 'pointer',
+      '&:hover': {
+        background: 'rgba(255,255,255,0.1)',
+        color: '#fff'
+      }
+    }),
+    saveBtn: eaglePickerCss({
+      padding: '4px 16px',
+      border: 'none',
+      borderRadius: '14px',
+      background: '#4096ff',
+      color: '#fff',
+      fontSize: '12px',
+      cursor: 'pointer',
+      fontWeight: 500,
+      '&:hover': {
+        background: '#63a9ff'
+      }
     }),
     state: eaglePickerCss({
       padding: '24px',
@@ -1599,18 +1627,27 @@ return (${body})`
     // 弹层内维护自己的选中状态：手动新增的标签要能立刻在列表里看到
     const [localTags, setLocalTags] = useState(Array.isArray(selectedTags) ? selectedTags : []);
     const [localFolderId, setLocalFolderId] = useState(selectedFolderId || '');
+    const [localFolderName, setLocalFolderName] = useState('');
     const emitTags = (nextTags) => {
+      // 只改弹层内的临时状态，点「保存」才写回配置
       setLocalTags(nextTags);
-      onChange({
-        tags: nextTags
-      });
     };
     const emitFolder = (id, name) => {
       setLocalFolderId(id);
-      onChange({
-        folder_id: id,
-        folder_name: name
-      });
+      setLocalFolderName(name);
+    };
+    const commitSelection = () => {
+      if (isFolder) {
+        onChange({
+          folder_id: localFolderId,
+          folder_name: localFolderId ? localFolderName : ''
+        });
+      } else {
+        onChange({
+          tags: localTags
+        });
+      }
+      onClose();
     };
     useEffect(() => {
       let alive = true;
@@ -1798,9 +1835,12 @@ return (${body})`
                     }
                   })
                 : null,
-              jsx('span', {
-                className: eaglePickerStyles.hint,
-                children: isFolder ? '单选' : '可多选'
+              jsx('button', {
+                className: eaglePickerStyles.escBtn,
+                type: 'button',
+                title: '关闭并放弃本次选择',
+                onClick: () => onClose(),
+                children: 'Esc 关闭'
               })
             ]
           }),
@@ -1843,8 +1883,11 @@ return (${body})`
               jsx('span', {
                 children: isFolder ? '点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级' : '点击切换；黄字为手动新增的标签'
               }),
-              jsx('span', {
-                children: 'Esc 关闭'
+              jsx('button', {
+                className: eaglePickerStyles.saveBtn,
+                type: 'button',
+                onClick: () => commitSelection(),
+                children: '保存'
               })
             ]
           })

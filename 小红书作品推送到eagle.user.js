@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.1
+// @version      1.4.0
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -700,7 +700,9 @@
       const timeoutMs = Number(opts.timeoutMs || 30000);
       const intervalMs = Number(opts.intervalMs || 800);
       const deadline = Date.now() + timeoutMs;
+      let round = 0;
       for (;;) {
+        round += 1;
         let hit = false;
         try {
           hit = await this.findExisting(task, { fresh: true });
@@ -709,7 +711,10 @@
         }
         if (hit) return true;
         if (Date.now() >= deadline) return false;
-        await sleep(intervalMs);
+        // Eagle 刚收任务必然还没入库，前两次只歇 120ms；之后 500→2000ms 递增，
+        // 轮询次数少一半以上，确认速度反而更快
+        const pause = round <= 2 ? 120 : Math.min(intervalMs * Math.ceil((round - 2) / 2), 2000);
+        await sleep(pause);
       }
     },
 
@@ -1598,6 +1603,10 @@
     let unconfirmed = 0;
     let firstError = '';
     showToast(`正在推送到 Eagle（共 ${tasks.length} 个文件）...`, 60000);
+    // 两段式：先把所有文件「提交」给 Eagle（只是入 Eagle 自己的下载队列，与小红书页面无关），
+    // 下载由 Eagle 本地并发完成；全部提交后再统一确认入库。逐张提交→逐张死等会让
+    // 图集耗时翻好几倍，且等待对反爬毫无帮助（对小红书的请求一个都没多）。
+    const committed = [];
     for (const task of tasks) {
       try {
         if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
@@ -1619,20 +1628,23 @@
         } catch (err) {
           // 防盗链签名偶发失效时重试一次就能过；仍是失败才算真失败
           log.warn('push retry once', task, err);
-          await sleep(400);
+          await sleep(250);
           await eagle.addFromURL(payload);
         }
         saved += 1;
+        committed.push(task);
         // 刚推完就把这条 URL 的查重缓存清掉，否则同一件再推一次仍会入库
         eagle.lookupCache.delete(eagle.normalizeUrl(task.website) || task.website);
-        // 等 Eagle 真的把素材写进库再算成功（图集多图时避免「全成功但库里没有」）
-        const indexed = await eagle.waitUntilIndexed(task, { timeoutMs: 30000, intervalMs: 800 });
-        if (!indexed) unconfirmed += 1;
       } catch (err) {
         failed += 1;
         firstError = firstError || String((err && err.message) || err);
         log.error('push failed', task, err);
       }
+    }
+    // 收尾统一确认：等 Eagle 把提交的素材真正写进库（图集多图时避免「全成功但库里没有」）
+    if (committed.length > 0) {
+      const indexed = await eagle.waitUntilIndexed(committed[committed.length - 1], { timeoutMs: 30000, intervalMs: 800 });
+      if (!indexed) unconfirmed += committed.length;
     }
     const parts = [];
     if (saved > 0) parts.push(`${saved} 成功`);
@@ -1714,7 +1726,8 @@
         const blob = await downloadViaGM(task.url, task.name);
         saveBlob(blob, `${task.name}.${fileExt(task)}`);
         saved += 1;
-        await sleep(120);
+        // 下载不经 Eagle、是浏览器直连 CDN，这才是风控敏感面：每 3 张歇 100ms 缓一缓
+        if (saved % 3 === 0) await sleep(100);
       } catch (err) {
         failed += 1;
         firstError = firstError || String((err && err.message) || err);

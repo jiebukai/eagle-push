@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            微博作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         1.2.0
+// @version         1.3.0
 // @description     把微博作品（图集 / 视频 / 动图）推送到 Eagle 素材库：可选目标文件夹与标签、可按作者名归类、支持快捷键与当前页批量推送、自动跳过已推送过的素材
 // @author          jiebukai
 // @match           https://weibo.com/*
@@ -1119,7 +1119,11 @@
       "." + NS + "-pickItem:hover{background:#33333a}",
       "." + NS + "-pickItemOn{background:#4a3418;color:#ffab4d;font-weight:600}",
       "." + NS + "-pickManual{margin:0 12px 8px;padding:6px 10px;border:1px solid #3a3a42;border-radius:8px;background:#2e2e35;color:#e8e8ea;font-size:12px;outline:none}",
-      "." + NS + "-pickFoot{display:flex;justify-content:space-between;gap:8px;padding:8px 12px;border-top:1px solid #3a3a42;color:#8a8a94;font-size:11px}",
+      "." + NS + "-pickFoot{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid #3a3a42;color:#8a8a94;font-size:11px}",
+      "." + NS + "-pickEsc{flex:0 0 auto;padding:5px 10px;border:1px solid #3d3d46;border-radius:6px;background:transparent;color:#b3b3bd;font-size:11px;cursor:pointer}",
+      "." + NS + "-pickEsc:hover{background:#33333a;color:#fff}",
+      "." + NS + "-pickSave{padding:4px 16px;border:none;border-radius:14px;background:#ff8200;color:#fff;font-size:12px;cursor:pointer;font-weight:500}",
+      "." + NS + "-pickSave:hover{background:#ff9a33}",
       "." + NS + "-pickState{padding:18px;text-align:center;color:#8a8a94;font-size:12px}",
       "." + NS + "-field{flex:1;min-width:0;color:#b9b9c2;font-size:12px;word-break:break-all}",
       "." + NS + "-fieldRow{display:flex;align-items:center;gap:6px;flex:1;min-width:0}",
@@ -1570,6 +1574,7 @@
     const collapsedFolders = new Set();
     let tags = [];
     let pickedFolderId = opts.selectedFolderId || "";
+    let pickedFolderName = "";
     let pickedTags = Array.isArray(opts.selectedTags) ? opts.selectedTags.slice() : [];
     let folderNames = {};
 
@@ -1599,10 +1604,12 @@
     }
     const body = h("div", { class: NS + "-pickBody" + (isFolder ? "" : " " + NS + "-pickTwoCol") });
     const manualInput = isFolder ? null : h("input", { class: NS + "-pickManual", type: "text", placeholder: "手动输入标签，逗号分隔，回车添加" });
-    const emit = () => {
+    // 选择只改弹层内的临时状态，点「保存」才写回配置
+    const commit = () => {
       if (typeof opts.onChange !== "function") return;
-      if (isFolder) opts.onChange({ folder_id: pickedFolderId, folder_name: folderNames[pickedFolderId] || "" });
+      if (isFolder) opts.onChange({ folder_id: pickedFolderId, folder_name: pickedFolderId ? (pickedFolderName || "") : "" });
       else opts.onChange({ tags: pickedTags.slice() });
+      closeEaglePicker();
     };
     const render = () => {
       if (expandBtn) expandBtn.textContent = collapsedFolders.size > 0 ? "展开全部" : "只留一级";
@@ -1616,7 +1623,7 @@
           shown += 1;
           body.appendChild(h("div", {
             class: NS + "-pickItem" + (pickedFolderId ? "" : " " + NS + "-pickItemOn"),
-            onclick: () => { pickedFolderId = ""; render(); emit(); }
+            onclick: () => { pickedFolderId = ""; pickedFolderName = ""; render(); }
           }, "（库根目录）"));
         }
         if (q) {
@@ -1626,7 +1633,7 @@
             shown += 1;
             body.appendChild(h("div", {
               class: NS + "-pickItem" + (pickedFolderId === row.id ? " " + NS + "-pickItemOn" : ""),
-              onclick: () => { pickedFolderId = row.id; render(); emit(); }
+              onclick: () => { pickedFolderId = row.id; pickedFolderName = row.name; render(); }
             }, row.path));
           });
         } else {
@@ -1638,7 +1645,7 @@
               body.appendChild(h("div", {
                 class: NS + "-pickItem" + (pickedFolderId === node.id ? " " + NS + "-pickItemOn" : ""),
                 style: { paddingLeft: (8 + depth * 14) + "px" },
-                onclick: () => { pickedFolderId = node.id; render(); emit(); }
+                onclick: () => { pickedFolderId = node.id; pickedFolderName = node.name || "（未命名）"; render(); }
               }, [
                 h("span", {
                   class: NS + "-pickCaret" + (hasKids ? "" : " " + NS + "-pickCaretEmpty"),
@@ -1668,7 +1675,7 @@
             class: NS + "-pickItem" + (isPicked ? " " + NS + "-pickItemOn" : ""),
             onclick: () => {
               pickedTags = isPicked ? pickedTags.filter((x) => x !== name) : pickedTags.concat([name]);
-              render(); emit();
+              render();
             }
           }, name));
         });
@@ -1687,7 +1694,6 @@
         });
         manualInput.value = "";
         render();
-        emit();
       });
     }
 
@@ -1699,13 +1705,14 @@
         h("div", { class: NS + "-pickHead" }, [
           search,
           expandBtn || null,
-          h("span", { class: NS + "-pickHint", text: isFolder ? "单选" : "可多选" })
+          h("button", { class: NS + "-pickEsc", text: "Esc 关闭", title: "关闭并放弃本次选择", type: "button",
+            onclick: () => closeEaglePicker() })
         ]),
         body,
         manualInput,
         h("div", { class: NS + "-pickFoot" }, [
           h("span", { text: isFolder ? "点名称选中，点 ▸/▾ 展开收起，搜索会穿透所有层级" : "点击切换选中；手动输入的标签也会带上" }),
-          h("span", { text: "Esc 关闭" })
+          h("button", { class: NS + "-pickSave", text: "保存", type: "button", onclick: () => commit() })
         ])
       ])
     ]);

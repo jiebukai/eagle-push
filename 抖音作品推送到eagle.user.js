@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.1.1
+// @version         3.1.2
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -1013,9 +1013,6 @@
             base_url: 'http://127.0.0.1:41595',
             folder_id: '',
             folder_name: '',
-            // 平台子文件夹：作者夹的上一级。留空＝用默认名「抖音」。
-            // 目录选「图片」时，作者夹建在「图片/抖音」下，不会和微博、小红书同名作者合并。
-            platform_folder_name: '',
             tags: [],
             skip_existing: true,
             author_as_tag: false,
@@ -2779,22 +2776,6 @@ return (${body})`
             children: [
               jsx('span', {
                 className: configModalStyles.label,
-                children: '平台文件夹名'
-              }),
-              jsx('input', {
-                className: configModalStyles.input,
-                type: 'text',
-                value: eagleCfg.platform_folder_name || '',
-                placeholder: '抖音',
-                onChange: (e3) => setEagleField({ platform_folder_name: e3.target.value.trim() })
-              })
-            ]
-          }),
-          jsx('div', {
-            className: configModalStyles.row,
-            children: [
-              jsx('span', {
-                className: configModalStyles.label,
                 children: '标签'
               }),
               jsx('span', {
@@ -3774,7 +3755,7 @@ return (${body})`
         }
         return null;
       };
-      const chain = walk(nodes, []);
+      const chain = walk(tree, []);
       if (!Array.isArray(chain) || chain.length === 0) return null;
       return { node: chain[chain.length - 1], chain };
     }
@@ -4054,7 +4035,7 @@ return (${body})`
             authorName,
             config.folder_id || '',
             options._dyBatchId || '',
-            config.platform_folder_name || '抖音'
+            '抖音'
           );
           if (authorFolderId) folders = [authorFolderId];
         } catch (err) {
@@ -4068,7 +4049,7 @@ return (${body})`
           const platformId = client.resolvePlatformFolderId(
             tree,
             config.folder_id || '',
-            config.platform_folder_name || '抖音'
+            '抖音'
           );
           if (platformId) folders = [platformId];
         } catch (err) {
@@ -8184,7 +8165,7 @@ return (${body})`
     const eagleAuthorAsFolder = eagleCfgNow.author_as_folder === true;
     const eagleTargetLabel =
       (eagleCfgNow.folder_name || '根目录') +
-      (eagleAuthorAsFolder ? '/' + (eagleCfgNow.platform_folder_name || '抖音') + '/作者名' : '') +
+      (eagleAuthorAsFolder ? '/抖音/作者名' : '') +
       ' · ' +
       (selectedEagleTags.length > 0 ? selectedEagleTags.length + ' 个标签' : '无标签') +
       (eagleAuthorAsFolder ? ' · 作者文件夹' : '') +
@@ -9324,7 +9305,7 @@ return (${body})`
         name,
         parentId,
         batchKey,
-        platformName || Config.global.features.downloader_config?.eagle?.platform_folder_name || '抖音'
+        platformName || '抖音'
       ),
     /** 调试用：查当前详情页解析到的作品（排查「推送成上一个作品」） */
     resolveCurrentMedia: (timeout) => mediaHandler.resolve_current_media(timeout),

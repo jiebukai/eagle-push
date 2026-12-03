@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.1
+// @version      1.2.2
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -66,9 +66,6 @@
     eagleToken: '',
     folderId: '',
     folderName: '',
-    // 平台子文件夹：作者夹的上一级。留空＝用站点默认名（小红书）。
-    // 目录选「图片」时，作者夹建在「图片/小红书」下，不会和抖音、微博的同名作者合并。
-    platformFolderName: '',
     tags: [],
     skipExisting: true,
     authorAsTag: false,
@@ -82,6 +79,8 @@
   const config = Object.assign({}, DEFAULT_CONFIG, GM_getValue(CONFIG_KEY, {}) || {});
   // 旧版本存过 sendReferer 开关，现在补请求头是恒开能力，清掉残留键
   delete config.sendReferer;
+  // 平台夹名曾是可配置项，容易被误填成「图片」这类上级目录名；现已固定为站点名，清掉残留
+  delete config.platformFolderName;
   const saveConfig = () => GM_setValue(CONFIG_KEY, config);
   if (!Array.isArray(config.tags)) config.tags = [];
   if (!Array.isArray(config.filenameFields) || config.filenameFields.length === 0) {
@@ -106,10 +105,10 @@
   // 各平台在 Eagle 里的默认子文件夹名。目录选「图片」这类总目录时，
   // 作者夹会建在「图片/小红书」下，避免抖音、微博的同名作者被合并到一起。
   const PLATFORM_FOLDER_FALLBACK = { xiaohongshu: '小红书', rednote: '小红书' };
-  const platformFolderName = () => sanitizeName(
-    config.platformFolderName || PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书',
-    60
-  );
+  // 平台夹名固定为站点名：这个脚本只服务小红书，做成可配置项只会让用户把它
+  // 误填成「图片」这类上级目录名（目标夹自身同名会被判成平台夹，素材直接落进
+  // 图片，作者夹和抖音/微博的平台夹同级）。
+  const platformFolderName = () => sanitizeName(PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书', 60);
 
   const formatTime = (value) => {
     const ts = Number(value);
@@ -616,7 +615,7 @@
         }
         return null;
       };
-      const chain = walk(nodes, []);
+      const chain = walk(tree, []);
       if (!Array.isArray(chain) || chain.length === 0) return null;
       return { node: chain[chain.length - 1], chain };
     },
@@ -1187,12 +1186,7 @@
     downloadShortcut.placeholder = 'M / Ctrl+Shift+M';
     addField('下载快捷键', downloadShortcut);
 
-    const platformInput = document.createElement('input');
-    platformInput.className = 'xhs-eagle-input';
-    platformInput.value = config.platformFolderName || '';
-    platformInput.placeholder = PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书';
-    addField('平台文件夹名', platformInput);
-    addHint(`勾选「作者名为文件夹」时，作者夹建在目标文件夹下的「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」子文件夹里（留空用默认名）。这样抖音、微博的同名作者不会串到同一个夹。`);
+    addHint(`「目录」建议选到「图片」这类总目录：素材会落在它下面的「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」子文件夹里，勾选「作者名为文件夹」时作者夹再建在「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」下面，不会和抖音、微博的同名作者串到同一个夹。找不到「${PLATFORM_FOLDER_FALLBACK[currentSite] || '小红书'}」时会直接放进目录所选的文件夹。`);
 
     const switchRow = document.createElement('div');
     switchRow.className = 'xhs-eagle-row';
@@ -1262,7 +1256,6 @@
       config.eagleToken = tokenInput.value.trim();
       config.shortcutPush = pushShortcut.value.trim() || 's';
       config.shortcutDownload = downloadShortcut.value.trim() || 'm';
-      config.platformFolderName = sanitizeName(platformInput.value, 60);
       config.imageFormat = imageFormat.value || 'jpeg';
       const fields = fieldsInput.value.split(/[,，]/).map((item) => item.trim()).filter((item) => NAME_FIELDS.includes(item));
       config.filenameFields = fields.length > 0 ? fields : [...DEFAULT_CONFIG.filenameFields];
@@ -1553,12 +1546,21 @@
     const batchId = `xhs:${getNoteId(note)}:${Date.now()}`;
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
-      const authorFolderId = await eagle.resolveAuthorFolder(noteAuthor(note), batchId);
-      if (authorFolderId) targetFolderId = authorFolderId;
-    } else {
+      try {
+        const authorFolderId = await eagle.resolveAuthorFolder(noteAuthor(note), batchId);
+        if (authorFolderId) targetFolderId = authorFolderId;
+      } catch (err) {
+        // 定位异常不能把整批推送打断：退回目录所选的文件夹，至少素材还能进库
+        console.warn('[xhs-eagle] 作者文件夹定位失败，回退到原目标文件夹', err);
+      }
+    } else if (config.folderId) {
       // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
       // 上级夹，目录选成「图片/抖音」时小红书素材就串到抖音里了。
-      targetFolderId = eagle.resolvePlatformFolderId(await eagle.getFolders()) || targetFolderId;
+      try {
+        targetFolderId = eagle.resolvePlatformFolderId(await eagle.getFolders()) || targetFolderId;
+      } catch (err) {
+        console.warn('[xhs-eagle] 平台文件夹定位失败，回退到原目标文件夹', err);
+      }
     }
     const folders = targetFolderId ? [targetFolderId] : [];
     let saved = 0;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            微博作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         1.1.1
+// @version         1.1.2
 // @description     把微博作品（图集 / 视频 / 动图）推送到 Eagle 素材库：可选目标文件夹与标签、可按作者名归类、支持快捷键与当前页批量推送、自动跳过已推送过的素材
 // @author          jiebukai
 // @match           https://weibo.com/*
@@ -67,9 +67,6 @@
     eagle_base_url: EAGLE_DEFAULT_BASE_URL,
     folder_id: "",
     folder_name: "",
-    // 平台子文件夹：作者夹的上一级。留空＝用默认名「微博」。
-    // 目录选「图片」时，作者夹建在「图片/微博」下，不会和抖音、小红书同名作者合并。
-    platform_folder_name: "",
     tags: [],
     skip_existing: true,
     send_referer: true,
@@ -154,6 +151,8 @@
   function loadCfg() {
     const saved = gmGet(CFG_KEY, {}) || {};
     const merged = Object.assign({}, DEFAULT_CFG, saved);
+    // 平台夹名曾是可配置项，容易被误填成「图片」这类上级目录名；现已固定为「微博」
+    delete merged.platform_folder_name;
     if (!Array.isArray(merged.tags)) merged.tags = [];
     return merged;
   }
@@ -873,7 +872,7 @@
      *   「目录选错了」这类配置错误。
      */
     static resolvePlatformFolderId(tree, baseId) {
-      const want = EagleClient.safeFolderName(cfg.platform_folder_name || "微博");
+      const want = EagleClient.safeFolderName("微博");
       const base = String(baseId || "");
       if (!base) return base;
       const entry = EagleClient.findFolderEntry(tree, base);
@@ -1317,7 +1316,6 @@
     const folderField = createFolderField();
     const tagField = createTagField();
     const tplInput = h("input", { type: "text", value: cfg.filename_template });
-    const platformInput = h("input", { type: "text", value: cfg.platform_folder_name || "", placeholder: "微博" });
     const keyInput = h("input", { type: "text", value: cfg.push_shortcut });
     const skipExisting = h("input", { type: "checkbox", checked: cfg.skip_existing !== false });
     const sendReferer = h("input", { type: "checkbox", checked: cfg.send_referer !== false });
@@ -1342,8 +1340,7 @@
       h("div", { class: NS + "-row", style: { alignItems: "flex-start" } }, [h("span", { class: NS + "-label", text: "标签" }), tagField.node]),
       h("div", { class: NS + "-row" }, [h("span", { class: NS + "-label", text: "文件名" }), tplInput]),
       h("div", { class: NS + "-hint", text: "占位符：{username} {userid} {mblogid} {uid} {index} {content} {YYYY} {MM} {DD} {HH} {mm} {ss} {original} {ext}" }),
-      h("div", { class: NS + "-row" }, [h("span", { class: NS + "-label", text: "平台文件夹名" }), platformInput]),
-      h("div", { class: NS + "-hint", text: "勾选「作者名建子文件夹」时，作者夹建在目标文件夹下的这个子文件夹里（留空用「微博」）。这样抖音、小红书的同名作者不会串到同一个夹。" }),
+      h("div", { class: NS + "-hint", text: "「目标文件夹」建议选到「图片」这类总目录：素材会落在它下面的「微博」子文件夹里；勾选「作者名建子文件夹」时作者夹再建在「微博」下面，不会和抖音、小红书的同名作者串到同一个夹。找不到「微博」时会直接放进目标文件夹。" }),
       h("div", { class: NS + "-row" }, [h("span", { class: NS + "-label", text: "动图取" }), animSelect]),
       h("label", { class: NS + "-row", style: { cursor: "pointer" } }, [skipExisting, h("span", { text: "跳过 Eagle 中已存在的素材" })]),
       h("label", { class: NS + "-row", style: { cursor: "pointer" } }, [sendReferer, h("span", { text: "推送时带 Referer / UA（微博 CDN 防盗链，建议开）" })]),
@@ -1367,7 +1364,6 @@
               video_with_cover: withCover.checked,
               set_added_date: setAddedDate.checked,
               enable_shortcut: enableShortcut.checked,
-              platform_folder_name: EagleClient.safeFolderName(platformInput.value),
               animated_mode: animSelect.value
             });
             closePanel();

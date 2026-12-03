@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            微博作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         1.1.0
+// @version         1.1.1
 // @description     把微博作品（图集 / 视频 / 动图）推送到 Eagle 素材库：可选目标文件夹与标签、可按作者名归类、支持快捷键与当前页批量推送、自动跳过已推送过的素材
 // @author          jiebukai
 // @match           https://weibo.com/*
@@ -775,6 +775,26 @@
       return null;
     }
 
+    /**
+     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
+     */
+    findFolderEntry(nodes, id) {
+      const target = String(id || '');
+      if (!target) return null;
+      const walk = (list, chain) => {
+        for (const node of Array.isArray(list) ? list : []) {
+          const nextChain = chain.concat(node);
+          if (node.id === target) return nextChain;
+          const hit = walk(node.children, nextChain);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const chain = walk(nodes, []);
+      if (!Array.isArray(chain) || chain.length === 0) return null;
+      return { node: chain[chain.length - 1], chain };
+    }
+
     static findFolderByName(nodes, name) {
       const target = String(name || "").trim();
       if (!target) return null;
@@ -855,15 +875,28 @@
     static resolvePlatformFolderId(tree, baseId) {
       const want = EagleClient.safeFolderName(cfg.platform_folder_name || "微博");
       const base = String(baseId || "");
-      const baseNode = base ? EagleClient.findFolderById(tree, base) : null;
-      if (!baseNode) return base;
-      if (String(baseNode.name || "").trim() === want) return base;
-      const children = Array.isArray(baseNode.children) ? baseNode.children : [];
-      const child = children.find((node) => String(node.name || "").trim() === want);
-      if (child && child.id) return child.id;
+      if (!base) return base;
+      const entry = EagleClient.findFolderEntry(tree, base);
+      if (!entry) return base;
+      if (String(entry.node.name || "").trim() === want) return base;
+      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级，
+      // 目录选成「图片」「图片/抖音」「图片/抖音/作者」时都能回到「微博」。
+      const scopes = [];
+      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
+      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
+      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
+      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
+        scopes.push(entry.chain[i].children);
+      }
+      scopes.push(entry.node.children);
+      for (let s = 0; s < scopes.length; s += 1) {
+        const scope = Array.isArray(scopes[s]) ? scopes[s] : [];
+        const child = scope.find((node) => String(node.name || "").trim() === want);
+        if (child && child.id) return child.id;
+      }
       if (!platformFolderWarned) {
         platformFolderWarned = true;
-        toast("⚠️ 没在「" + (baseNode.name || "目标文件夹") + "」下找到「" + want + "」子文件夹，素材会直接放进该文件夹", 6000);
+        toast("⚠️ 没在「" + (entry.node.name || "目标文件夹") + "」附近找到「" + want + "」文件夹，素材会直接放进目录所选的文件夹", 6000);
       }
       return base;
     }
@@ -968,6 +1001,16 @@
         }
       } catch (err) {
         warn("作者文件夹定位失败，回退到原目标文件夹", err);
+      }
+    } else {
+      // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
+      // 上级夹，目录选成「图片/抖音」时微博素材就串到抖音里了。
+      try {
+        const tree = await client.getFolders();
+        const platformId = EagleClient.resolvePlatformFolderId(tree, cfg.folder_id || "");
+        if (platformId) folders = [platformId];
+      } catch (err) {
+        warn("平台文件夹定位失败，回退到原目标文件夹", err);
       }
     }
     if (folders.length === 0) log("目标文件夹：库根目录（未选择文件夹）");

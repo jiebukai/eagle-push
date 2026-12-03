@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.1.0
+// @version         3.1.1
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -3760,6 +3760,26 @@ return (${body})`
       return id;
     }
     /**
+     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
+     */
+    findFolderEntry(tree, id) {
+      const target = String(id || '');
+      if (!target) return null;
+      const walk = (list, chain) => {
+        for (const node of Array.isArray(list) ? list : []) {
+          const nextChain = chain.concat(node);
+          if (node.id === target) return nextChain;
+          const hit = walk(node.children, nextChain);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const chain = walk(nodes, []);
+      if (!Array.isArray(chain) || chain.length === 0) return null;
+      return { node: chain[chain.length - 1], chain };
+    }
+
+    /**
      * 作者夹的父级：在目标文件夹（config.folder_id）下找平台子文件夹（默认「抖音」）。
      * - 目标文件夹本身就是平台夹时直接用，避免建出「图片/抖音/抖音/作者」。
      * - 找不到平台夹就回退目标文件夹本身，不自动创建：自动建夹会掩盖
@@ -3768,16 +3788,29 @@ return (${body})`
     resolvePlatformFolderId(tree, baseId, platformName) {
       const want = EagleClient.safeFolderName(platformName || '抖音');
       const base = String(baseId || '');
-      const baseNode = base ? EagleClient.findFolderById(tree, base) : null;
-      if (!baseNode) return base;
-      if (String(baseNode.name || '').trim() === want) return base;
-      const children = Array.isArray(baseNode.children) ? baseNode.children : [];
-      const child = children.find((node) => String(node.name || '').trim() === want);
-      if (child && child.id) return child.id;
+      if (!base) return base;
+      const entry = this.findFolderEntry(tree, base);
+      if (!entry) return base;
+      if (String(entry.node.name || '').trim() === want) return base;
+      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级，
+      // 目录选成「图片」「图片/微博」「图片/微博/作者」时都能回到「抖音」。
+      const scopes = [];
+      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
+      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
+      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
+      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
+        scopes.push(entry.chain[i].children);
+      }
+      scopes.push(entry.node.children);
+      for (const scope of scopes) {
+        const child = (Array.isArray(scope) ? scope : [])
+          .find((node) => String(node.name || '').trim() === want);
+        if (child && child.id) return child.id;
+      }
       if (!this._platformFolderWarned) {
         this._platformFolderWarned = true;
         console.warn(
-          `[dy-dl] 没在「${baseNode.name || '目标文件夹'}」下找到「${want}」子文件夹，素材会直接放进该文件夹`
+          `[dy-dl] 没在「${entry.node.name || '目标文件夹'}」附近找到「${want}」文件夹，素材会直接放进目录所选的文件夹`
         );
       }
       return base;
@@ -4026,6 +4059,20 @@ return (${body})`
           if (authorFolderId) folders = [authorFolderId];
         } catch (err) {
           console.warn('[dy-dl] 作者文件夹定位失败，回退到原目标文件夹', err);
+        }
+      } else {
+        // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
+        // 上级夹，目录选成「图片/微博」时抖音素材就串到微博里了。
+        try {
+          const tree = await client.getFolders();
+          const platformId = client.resolvePlatformFolderId(
+            tree,
+            config.folder_id || '',
+            config.platform_folder_name || '抖音'
+          );
+          if (platformId) folders = [platformId];
+        } catch (err) {
+          console.warn('[dy-dl] 平台文件夹定位失败，回退到原目标文件夹', err);
         }
       }
       const annotation = Downloader.buildEagleAnnotation(media, {

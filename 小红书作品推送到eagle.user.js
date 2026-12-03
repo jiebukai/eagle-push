@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.0
+// @version      1.2.1
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -601,6 +601,26 @@
       return null;
     },
 
+    /**
+     * 按 id 找文件夹并返回从根到该节点的链路，用于「就近向上找平台夹」。
+     */
+    findFolderEntry(tree, id) {
+      const target = String(id || '');
+      if (!target) return null;
+      const walk = (list, chain) => {
+        for (const node of Array.isArray(list) ? list : []) {
+          const nextChain = chain.concat(node);
+          if (node.id === target) return nextChain;
+          const hit = walk(node.children, nextChain);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const chain = walk(nodes, []);
+      if (!Array.isArray(chain) || chain.length === 0) return null;
+      return { node: chain[chain.length - 1], chain };
+    },
+
     /** 在给定层级里按名字找文件夹 */
     findFolderByName(nodes, name) {
       const target = String(name || '').trim();
@@ -645,19 +665,32 @@
      *   「目录选错了」这类配置错误，用户还以为已经在按平台分。
      */
     resolvePlatformFolderId(tree) {
-      const baseId = config.folderId || '';
       const want = platformFolderName();
-      const baseNode = baseId ? this.findFolderById(tree, baseId) : null;
-      if (!baseNode) return baseId;
-      if (String(baseNode.name || '').trim() === want) return baseId;
-      const child = (Array.isArray(baseNode.children) ? baseNode.children : [])
-        .find((node) => String(node.name || '').trim() === want);
-      if (child && child.id) return child.id;
+      const base = config.folderId || '';
+      if (!base) return base;
+      const entry = this.findFolderEntry(tree, base);
+      if (!entry) return base;
+      if (String(entry.node.name || '').trim() === want) return base;
+      // 就近找平台夹：先看目标夹自己的子级，再逐级往上、每级看同级的子级。
+      // 这样目录选成「图片」「图片/抖音」「图片/抖音/作者」时都能回到「小红书」。
+      const scopes = [];
+      // 先看目标夹「所在层级」的兄弟夹（父级、祖父级……），最后才看目标夹自己的
+      // 子级：目录选成「图片/抖音」时，真正的「小红书」夹在父级「图片」下，
+      // 比目标夹子级里恰好叫「小红书」的作者夹更可信。
+      for (let i = entry.chain.length - 2; i >= 0 && scopes.length < 3; i -= 1) {
+        scopes.push(entry.chain[i].children);
+      }
+      scopes.push(entry.node.children);
+      for (const scope of scopes) {
+        const child = (Array.isArray(scope) ? scope : [])
+          .find((node) => String(node.name || '').trim() === want);
+        if (child && child.id) return child.id;
+      }
       if (!this.platformFolderWarned) {
         this.platformFolderWarned = true;
-        showToast(`⚠️ 没在「${baseNode.name || '目标文件夹'}」下找到「${want}」子文件夹，素材会直接放进该文件夹`, 6000);
+        showToast(`⚠️ 没在「${entry.node.name || '目标文件夹'}」附近找到「${want}」文件夹，素材会直接放进目录所选的文件夹`, 6000);
       }
-      return baseId;
+      return base;
     },
 
     /**
@@ -1522,6 +1555,10 @@
     if (config.authorAsFolder) {
       const authorFolderId = await eagle.resolveAuthorFolder(noteAuthor(note), batchId);
       if (authorFolderId) targetFolderId = authorFolderId;
+    } else {
+      // 不开「作者名为文件夹」时素材同样要进平台夹：否则直接落进目录所选的
+      // 上级夹，目录选成「图片/抖音」时小红书素材就串到抖音里了。
+      targetFolderId = eagle.resolvePlatformFolderId(await eagle.getFolders()) || targetFolderId;
     }
     const folders = targetFolderId ? [targetFolderId] : [];
     let saved = 0;

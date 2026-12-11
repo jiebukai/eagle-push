@@ -38,8 +38,6 @@
  *     详情页的视频直链会拿不到（图片不受影响）。
  *
  * TODO（需要确认/补充的信息，见交付说明）：
- *   TODO-1: 本文件尚未推送到 jiebukai/eagle-push 仓库，@downloadURL / @updateURL 的 raw 链接
- *           在推送前会 404（不影响本地拖入安装）。
  *   TODO-2: X 的 graphql operation 名与响应结构随官方改版可能变化，harvestTweets 做了递归
  *           兜底提取，但若 X 大改（如彻底换掉 extended_entities.media 字段名）需要同步更新。
  *   TODO-3: 未实现的既有脚本能力（按需再加）：批量勾选面板（抖音形态）、「已推送」徽标持久化。

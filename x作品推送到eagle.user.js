@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.3
+// @version      1.2.4
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1139,7 +1139,7 @@
 .x-eagle-copy:hover{background:rgba(255,255,255,0.16);}
 .x-eagle-toast{position:fixed;left:50%;bottom:6rem;transform:translateX(-50%);max-width:80vw;padding:10px 16px;border-radius:10px;background:rgba(0,0,0,0.78);color:#fff;font-size:13.5px;line-height:1.45;z-index:2147483400;pointer-events:none;white-space:pre-wrap;text-align:center;font-family:sans-serif;opacity:0;transition:opacity 200ms ease;}
 .x-eagle-toast-show{opacity:1;}
-.x-eagle-inline{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;height:34.25px;min-width:34.25px;border-radius:999px;background:transparent;border:none;color:#8b98a5;cursor:pointer;font-size:13px;line-height:1;-webkit-user-select:none;user-select:none;transition:color .15s ease,background-color .15s ease;}
+.x-eagle-inline{display:inline-flex;align-self:center;align-items:center;justify-content:center;padding:0 4px;height:34.25px;min-width:34.25px;border-radius:999px;background:transparent;border:none;color:#8b98a5;cursor:pointer;font-size:13px;line-height:1;-webkit-user-select:none;user-select:none;transition:color .15s ease,background-color .15s ease;}
 .x-eagle-inline:hover{color:#1d9bf0;background:rgba(29,155,240,0.12);}
 .x-eagle-inline-busy{color:#1d9bf0;opacity:0.6;pointer-events:none;}
 .x-eagle-inline svg{width:20px;height:20px;fill:currentColor;pointer-events:none;}
@@ -1991,7 +1991,7 @@
     } else if (failed > 0) {
       showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
     } else {
-      showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 6000);
+      showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 2500);
     }
     // 入库确认改到后台：Eagle 的下载与入库在它自己进程里排队，提交完就已经算交付，
     // 再同步干等只会让界面卡住几十秒。确认结果以 toast 补发，不影响已提交的文件。
@@ -2000,8 +2000,8 @@
       const pendingCount = pending.length;
       eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
         .then((ok) => {
-          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 4000);
-          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 5000);
+          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 2500);
+          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 3000);
         })
         .catch(() => {});
     }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.11
+// @version      1.2.12
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2546,6 +2546,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     btn.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
   };
 
+  let lastScanCount = -1;
   const scanInlineButtons = () => {
     let articles;
     try {
@@ -2554,6 +2555,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       return;
     }
     articles.forEach(attachInlineButton);
+    const injectedCount = document.querySelectorAll('.x-eagle-inline').length;
+    if (articles.length !== lastScanCount) {
+      lastScanCount = articles.length;
+      console.info(`[x-eagle] 扫描到 ${articles.length} 条推文，已注入 ${injectedCount} 个推送键`);
+    }
     updateBatchButton();
   };
 

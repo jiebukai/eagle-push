@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.1.0
+// @version      1.1.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1110,10 +1110,10 @@
 .x-eagle-copy:hover{background:rgba(255,255,255,0.16);}
 .x-eagle-toast{position:fixed;left:50%;bottom:6rem;transform:translateX(-50%);max-width:80vw;padding:10px 16px;border-radius:10px;background:rgba(0,0,0,0.78);color:#fff;font-size:13.5px;line-height:1.45;z-index:2147483400;pointer-events:none;white-space:pre-wrap;text-align:center;font-family:sans-serif;opacity:0;transition:opacity 200ms ease;}
 .x-eagle-toast-show{opacity:1;}
-.x-eagle-inline{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;height:34.25px;min-width:34.25px;border-radius:999px;background:transparent;border:none;color:#71767b;cursor:pointer;font-size:13px;line-height:1;-webkit-user-select:none;user-select:none;}
-.x-eagle-inline:hover{color:#1d9bf0;background:rgba(29,155,240,0.1);}
+.x-eagle-inline{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;height:34.25px;min-width:34.25px;border-radius:999px;background:transparent;border:none;color:#8b98a5;cursor:pointer;font-size:13px;line-height:1;-webkit-user-select:none;user-select:none;transition:color .15s ease,background-color .15s ease;}
+.x-eagle-inline:hover{color:#1d9bf0;background:rgba(29,155,240,0.12);}
 .x-eagle-inline-busy{color:#1d9bf0;opacity:0.6;pointer-events:none;}
-.x-eagle-inline svg{width:18.75px;height:18.75px;fill:currentColor;pointer-events:none;}
+.x-eagle-inline svg{width:20px;height:20px;fill:currentColor;pointer-events:none;}
 `;
     document.head.appendChild(style);
   };
@@ -2376,12 +2376,20 @@
     return { tweet: null, source: '' };
   };
 
-  /** 找操作栏注入点：回复按钮 testid 最稳；失败再试转发/喜欢按钮 */
+  /**
+   * 找操作栏注入点：优先整个操作栏容器（div[role="group"]），按钮追加到末尾即最右端；
+   * 容器拿不到时退回「回复按钮所在单元格」。锚点仍用 data-testid，不依赖会随版本变的 class。
+   */
   const findActionBarHost = (article) => {
     const anchor = article.querySelector('[data-testid="reply"]') ||
       article.querySelector('[data-testid="retweet"]') ||
       article.querySelector('[data-testid="like"]');
     if (!anchor) return null;
+    const bar = anchor.closest('div[role="group"]');
+    if (bar) {
+      const rect = bar.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return bar;
+    }
     const cell = anchor.closest('[role="button"]') ? anchor.closest('[role="button"]').parentElement : anchor.parentElement;
     return cell && cell.parentElement ? cell : null;
   };

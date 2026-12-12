@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.21
+// @version      1.2.22
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2570,6 +2570,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     try {
       const resolved = await collectTweetFromArticle(article, id);
       if (!resolved.tweet) {
+        const cached = tweetCache.get(String(id));
+        console.warn(`[x-eagle] 推送失败：id=${id} 缓存=${cached ? `有(media=${(cached.media || []).length})` : '无'} 缓存总量=${tweetCache.size}`);
         showToast('❌ 没读到这条作品的数据，滚动刷新一下再试');
         return;
       }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.1
+// @version      1.2.2
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -776,6 +776,33 @@
           }
         }
         throw err;
+      }
+    },
+
+    /**
+     * 等一批素材全部进库：逐轮对还没命中的 task 复查，全部命中才返回 true。
+     * 之前只查 committed 的最后一条，图集里最后一张走代理慢时就误报「待确认入库」。
+     */
+    async waitUntilAllIndexed(tasks, options) {
+      const opts = options || {};
+      const timeoutMs = Number(opts.timeoutMs || 90000);
+      const intervalMs = Number(opts.intervalMs || 900);
+      const deadline = Date.now() + timeoutMs;
+      const pending = tasks.slice();
+      let round = 0;
+      for (;;) {
+        round += 1;
+        for (let i = pending.length - 1; i >= 0; i -= 1) {
+          try {
+            if (await this.findExisting(pending[i], { fresh: true })) pending.splice(i, 1);
+          } catch (err) {
+            log.debug('waitUntilAllIndexed lookup failed', err);
+          }
+        }
+        if (pending.length === 0) return true;
+        if (Date.now() >= deadline) return false;
+        const pause = round <= 2 ? 120 : Math.min(intervalMs * Math.ceil((round - 2) / 2), 2000);
+        await sleep(pause);
       }
     },
 
@@ -1957,8 +1984,8 @@
     }
     // 收尾统一确认：等 Eagle 把提交的素材真正写进库（图集多图时避免「全成功但库里没有」）
     if (committed.length > 0) {
-      showToast(`已提交，等待 Eagle 入库确认（${committed.length} 个文件）...`, 60000);
-      const indexed = await eagle.waitUntilIndexed(committed[committed.length - 1], { timeoutMs: 30000, intervalMs: 800 });
+      showToast(`已提交，等待 Eagle 入库确认（${committed.length} 个文件）...`, 120000);
+      const indexed = await eagle.waitUntilAllIndexed(committed, { timeoutMs: 90000, intervalMs: 900 });
       if (!indexed) unconfirmed += committed.length;
     }
     const parts = [];
@@ -2563,7 +2590,7 @@
   const updateBatchButton = () => {
     if (!batchEl) return;
     const n = collectBatchTargets().length;
-    batchEl.style.display = n > 0 ? '' : 'none';
+    batchEl.style.display = n > 0 ? 'inline-flex' : 'none';
     batchEl.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
   };
 

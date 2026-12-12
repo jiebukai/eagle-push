@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.15
+// @version      1.2.16
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -269,6 +269,7 @@
       const out = new Map();
       collectTweets(json, out, 0);
       out.forEach((tweet) => cacheTweet(tweet));
+      if (out.size) console.info(`[x-eagle] 响应解析到 ${out.size} 条推文数据`);
     } catch (err) {
       log.debug('harvestTweets failed', err);
     }
@@ -302,6 +303,7 @@
           const input = args[0];
           const url = typeof input === 'string' ? input : String((input && input.url) || '');
           if (isTweetApiUrl(url)) {
+            console.info('[x-eagle] 拦截 graphql：', url);
             promise.then((res) => {
               try {
                 if (!res || !res.clone) return;
@@ -343,7 +345,7 @@
         return origSend.apply(this, args);
       };
     }
-    log.debug('network hook installed');
+    console.info('[x-eagle] 网络 hook 已安装 (fetch=' + (typeof originalFetch === 'function') + ')');
   };
 
   // ── DOM 兜底：视频拿不到时至少把图片推上去 ──
@@ -2450,7 +2452,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 
   const attachInlineButton = (article) => {
     try {
-      if (article.dataset[INLINE_MARK] === 'on') return;
+      // X 重渲染会删掉注入的节点但可能保留 dataset，只认 mark 会永久漏注入
+      if (article.dataset[INLINE_MARK] === 'on' && article.querySelector('.x-eagle-inline')) return;
       const host = findActionBarHost(article);
       if (!host) {
         console.warn('[x-eagle] 未找到操作栏，跳过注入', article);

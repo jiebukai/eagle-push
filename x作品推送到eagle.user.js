@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.25
+// @version      1.2.26
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -70,6 +70,8 @@
     skipExisting: true,
     authorAsTag: false,
     authorAsFolder: false,
+    // 作者名文件夹用哪个名字：display=昵称、handle=账号、both=昵称@账号
+    authorFolderName: 'display',
     inlinePush: true,
     pushedBadge: true,
     batchPush: true,
@@ -523,6 +525,22 @@
 
   const tweetDisplayName = (tweet) => String(tweet?.displayName || '').trim();
 
+  /**
+   * 作者名文件夹用的名字：按设置取昵称 / 账号 / 昵称@账号。
+   * 昵称为空时退回账号，避免建出空文件夹。
+   */
+  const authorFolderLabel = (tweet) => {
+    const handle = tweetAuthor(tweet);
+    const display = tweetDisplayName(tweet);
+    const mode = String(config.authorFolderName || 'display');
+    if (mode === 'handle') return handle;
+    if (mode === 'both') {
+      if (display && handle) return `${display}@${handle}`;
+      return display || handle;
+    }
+    return display || handle;
+  };
+
   const tweetTitle = (tweet) => String(tweet?.fullText || '').split('\n')[0].trim();
 
   const tweetDesc = (tweet) => String(tweet?.fullText || '').trim();
@@ -579,15 +597,35 @@
       if (media.length === 0 && !text) return null;
       const status = readStatusLink(article);
       const handle = status.handle || (location.pathname.match(/^\/([A-Za-z0-9_]{1,20})\/status/) || [])[1] || '';
+      // DOM 兜底也尽量补齐昵称 / 标签 / 互动数：新版页面多数走 RSC 载荷，
+      // 但时间线点击进入等场景会退到 DOM，缺了它们文件名里的对应字段就是空的。
+      const nameBox = article.querySelector('[data-testid="User-Name"]');
+      const displayName = String(nameBox?.querySelector('span')?.textContent || '').trim();
+      const hashtags = [...article.querySelectorAll('[data-testid="tweetText"] a[href*="/hashtag/"]')]
+        .map((a) => String(a.textContent || '').replace(/^#/, '').trim())
+        .filter(Boolean);
+      const readCount = (testId) => {
+        const el = article.querySelector(`[data-testid="${testId}"]`);
+        if (!el) return '';
+        const span = el.querySelector('[data-testid="app-text-transition-container"]') || el.querySelector('span[dir="ltr"]');
+        return String(span?.textContent || '').trim();
+      };
       return {
         id: status.id || id,
         screenName: handle,
-        displayName: '',
+        displayName,
         userId: '',
         createdAt: String(article.querySelector('time')?.getAttribute('datetime') || ''),
         fullText: text,
-        hashtags: [],
-        counts: { likes: '', bookmarks: '', replies: '', retweets: '', quotes: '', views: '' },
+        hashtags,
+        counts: {
+          likes: readCount('like'),
+          bookmarks: readCount('bookmark'),
+          replies: readCount('reply'),
+          retweets: readCount('retweet'),
+          quotes: '',
+          views: readCount('analytics')
+        },
         media,
         isRetweet: false,
         retweetOf: '',
@@ -1678,7 +1716,28 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     pushShortcut.placeholder = 'S / Ctrl+Shift+S';
     addField('推送快捷键', pushShortcut);
 
-    addHint('「目录」选中的文件夹就是推送目标：不勾「作者名为文件夹」时素材直接进这个文件夹，勾了则在它下面按作者名（@handle）找/建子文件夹。想按平台分开就选到对应平台的文件夹（如「图片/X」），脚本不会再自动猜测平台。');
+    addHint('「目录」选中的文件夹就是推送目标：不勾「作者名为文件夹」时素材直接进这个文件夹，勾了则在它下面按作者名找/建子文件夹。想按平台分开就选到对应平台的文件夹（如「图片/X」），脚本不会再自动猜测平台。');
+
+    // 作者名文件夹用哪个名字（三选一）
+    const folderNameSelect = document.createElement('select');
+    folderNameSelect.className = 'x-eagle-input';
+    [
+      ['display', '作者昵称（如 空镜Titanium）'],
+      ['handle', '账号（如 kjtitanium_）'],
+      ['both', '昵称@账号（如 空镜Titanium@kjtitanium_）']
+    ].forEach(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      folderNameSelect.appendChild(option);
+    });
+    folderNameSelect.value = ['display', 'handle', 'both'].includes(config.authorFolderName) ? config.authorFolderName : 'display';
+    folderNameSelect.addEventListener('change', () => {
+      config.authorFolderName = folderNameSelect.value;
+      saveConfig();
+    });
+    addField('作者名文件夹命名', folderNameSelect);
+    addHint('仅勾选「作者名为文件夹」时生效；没有昵称时自动退回账号名。');
 
     const switchRow = document.createElement('div');
     // 勾选项竖排一行一个（与小红书 1.3.1 起一致）
@@ -1922,7 +1981,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       if (config.authorAsTag && handle && !pushTags.includes(handle)) pushTags.push(handle);
       addKV('将写入标签', pushTags.length > 0 ? pushTags.join('、') : '无（素材不带标签）');
       addKV('目标文件夹', config.authorAsFolder
-        ? `${sanitizeName(handle, 60) || '@handle'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
+        ? `${sanitizeName(authorFolderLabel(tweet), 60) || '作者名'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
         : (config.folderName || '根目录'));
 
       addSection(`媒体直链（${mediaDetails.length} 条）`);
@@ -2044,7 +2103,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
       try {
-        const authorFolderId = await eagle.resolveAuthorFolder(tweetAuthor(tweet), batchId);
+        const authorFolderId = await eagle.resolveAuthorFolder(authorFolderLabel(tweet), batchId);
         if (authorFolderId) targetFolderId = authorFolderId;
       } catch (err) {
         // 定位异常不能把整批推送打断：退回目录所选的文件夹，至少素材还能进库
@@ -2352,7 +2411,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const hintParts = [
       tags.length > 0 ? `标签：${tags.join('、')}` : '标签：无（素材不写入任何标签）',
       config.authorAsFolder
-        ? `文件夹：${authorName || '作者名'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
+        ? `文件夹：${(tweet ? authorFolderLabel(tweet) : '') || '作者名'}${config.folderName ? `（在 ${config.folderName} 下）` : '（在根目录下）'}`
         : `文件夹：${config.folderName || '根目录'}`
     ];
     hint.textContent = hintParts.join(' ｜ ');

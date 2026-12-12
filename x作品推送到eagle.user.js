@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.22
+// @version      1.2.23
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -358,6 +358,54 @@
       log.debug('harvestFromHtml failed', err);
     }
   };
+
+  /**
+   * 按 id 现取该推文详情页 HTML，从 RSC 载荷里解析。
+   * 详情页 SSR 只带主推文和少量回复，列表页/更多回复里的推文都没进缓存，靠这里兜底。
+   */
+  const harvestTweetById = (id) => new Promise((resolve) => {
+    if (!id) return resolve(null);
+    try {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: `https://x.com/i/status/${id}`,
+        headers: { 'x-twitter-client-language': 'en' },
+        timeout: 15000,
+        onload: (res) => {
+          try {
+            if (!res || res.status !== 200 || !res.responseText) return resolve(null);
+            const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
+            const parts = doc.querySelectorAll('script[data-tsr-stream-part]');
+            const out = new Map();
+            parts.forEach((part) => {
+              const code = part.textContent || '';
+              const re = /value:"((?:[^"\\]|\\.)*)"/g;
+              let m = re.exec(code);
+              while (m) {
+                try {
+                  const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
+                  collectTweets(obj, out, 0);
+                } catch (err) { /* 单段解析失败不影响其它段 */ }
+                m = re.exec(code);
+              }
+            });
+            out.forEach((tweet) => cacheTweet(tweet));
+            const hit = out.get(String(id)) || null;
+            if (hit) console.info(`[x-eagle] 按 id 现取成功：${id}（媒体 ${(hit.media || []).length} 个）`);
+            resolve(hit);
+          } catch (err) {
+            log.debug('harvestTweetById parse failed', err);
+            resolve(null);
+          }
+        },
+        onerror: () => resolve(null),
+        ontimeout: () => resolve(null),
+      });
+    } catch (err) {
+      log.debug('harvestTweetById failed', err);
+      resolve(null);
+    }
+  });
 
   /** 在页面上下文安装 fetch/XHR hook（只装一次），把 graphql 响应喂给 harvestTweets */
   const installNetworkHook = () => {
@@ -2475,6 +2523,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     }
     const domTweet = extractTweetFromDom(id, article);
     if (domTweet) return { tweet: domTweet, source: 'dom' };
+    // 详情页 SSR 只带主推文与少量回复，其余推文按 id 现取详情页 HTML
+    const fetched = await harvestTweetById(id);
+    if (fetched) return { tweet: fetched, source: 'html' };
     return { tweet: null, source: '' };
   };
 

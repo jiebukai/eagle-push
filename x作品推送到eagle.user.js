@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.5
+// @version      1.2.6
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1149,10 +1149,10 @@
 .x-eagle-batch{position:fixed;right:24px;bottom:170px;z-index:2147483300;display:none;align-items:center;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(29,155,240,0.92);color:#fff;font-size:12.5px;line-height:1;font-family:sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,0.3);}
 .x-eagle-batch:hover{background:#1d9bf0;}
 .x-eagle-batch[disabled]{opacity:0.6;cursor:default;}
-.x-eagle-check{display:inline-flex;align-self:center;align-items:center;justify-content:center;width:24px;height:24px;margin-left:6px;border-radius:50%;border:1.5px solid #536471;background:transparent;color:transparent;font-size:13px;font-weight:700;line-height:1;font-family:sans-serif;cursor:pointer;-webkit-user-select:none;user-select:none;transition:background-color .15s ease,border-color .15s ease,color .15s ease;}
-.x-eagle-check:hover{border-color:#1d9bf0;color:rgba(29,155,240,0.55);}
-.x-eagle-check-on{background:#1d9bf0;border-color:#1d9bf0;color:#fff;}
-.x-eagle-check-on:hover{background:#1a8cd8;border-color:#1a8cd8;color:#fff;}
+.x-eagle-pick{display:inline-flex;align-self:center;align-items:center;justify-content:center;width:24px;height:24px;margin-right:6px;border-radius:50%;border:1.5px solid #536471;background:transparent;color:transparent;font-size:13px;font-weight:700;line-height:1;font-family:sans-serif;cursor:pointer;-webkit-user-select:none;user-select:none;transition:background-color .15s ease,border-color .15s ease,color .15s ease;}
+.x-eagle-pick:hover{border-color:#1d9bf0;color:rgba(29,155,240,0.55);}
+.x-eagle-pick-on{background:#1d9bf0;border-color:#1d9bf0;color:#fff;}
+.x-eagle-pick-on:hover{background:#1a8cd8;border-color:#1a8cd8;color:#fff;}
 article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-radius:12px;}
 `;
     document.head.appendChild(style);
@@ -2414,6 +2414,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 
   /** v1.2.5：勾选式批量的选中集合，纯内存、不依赖当前可见列表，所以滚动不会丢 */
   const selectedIds = new Set();
+  /** v1.2.6：勾选那一刻就把 tweet 快照下来，滚动后 tweetCache 不再命中也不会「数据已失效」 */
+  const selectedTweets = new Map();
   /** 详情页是「单条作品」的上下文，下面列的全是回复，批量推没有意义 */
   const isStatusDetailPage = () => /\/status\/\d+/.test(location.pathname);
 
@@ -2436,12 +2438,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     el.setAttribute('role', 'button');
     el.setAttribute('aria-label', '选中以便批量推送');
     el.title = '选中以便批量推送';
-    el.className = 'x-eagle-check';
-    el.dataset.xeagleCheckId = String(id);
+    el.className = 'x-eagle-pick';
+    el.dataset.xeaglePickId = String(id);
     el.textContent = '✓';
     const paint = () => {
       const on = selectedIds.has(String(id));
-      el.classList.toggle('x-eagle-check-on', on);
+      el.classList.toggle('x-eagle-pick-on', on);
       article.classList.toggle('x-eagle-selected', on);
     };
     paint();
@@ -2449,8 +2451,15 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       ev.preventDefault();
       ev.stopPropagation();
       const key = String(id);
-      if (selectedIds.has(key)) selectedIds.delete(key);
-      else selectedIds.add(key);
+      if (selectedIds.has(key)) {
+        selectedIds.delete(key);
+        selectedTweets.delete(key);
+      } else {
+        selectedIds.add(key);
+        // 勾的瞬间快照：此时 article 还在 DOM 里，能拿到完整图片/视频
+        const snap = tweetCache.get(key) || extractTweetFromDom(key, article);
+        if (snap) selectedTweets.set(key, snap);
+      }
       paint();
       updateBatchButton();
     });
@@ -2536,9 +2545,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         btn.classList.add('x-eagle-inline-busy');
         pushFromArticle(article, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
       });
-      // v1.2.5：批量改为「先勾选、再统一推」，不再依赖当前可见列表
+      // v1.2.5：批量改为「先勾选、再统一推」，不再依赖当前可见列表；v1.2.6 勾选框移到操作栏最左（评论键左侧）
       if (config.batchPush !== false && !isStatusDetailPage()) {
-        host.appendChild(buildCheckButton(id, article));
+        host.insertBefore(buildCheckButton(id, article), host.firstElementChild);
       }
       host.appendChild(btn);
       if (config.pushedBadge !== false && loadPushedIds().has(String(id))) btn.classList.add('x-eagle-inline-pushed');
@@ -2576,12 +2585,13 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const list = [];
     const missing = [];
     ids.forEach((id) => {
-      const cached = tweetCache.get(String(id));
-      if (cached && buildTasks(cached).length > 0) list.push({ id, tweet: cached });
+      // 勾选时已快照，这里优先用快照；兜底再查一次 tweetCache
+      const tweet = selectedTweets.get(String(id)) || tweetCache.get(String(id));
+      if (tweet && buildTasks(tweet).length > 0) list.push({ id, tweet });
       else missing.push(id);
     });
     if (list.length === 0) {
-      showToast(`选中的 ${ids.length} 条数据已失效，回到原页面刷新后再选`);
+      showToast(`选中的 ${ids.length} 条没读到图/视频，滑动刷新页面后重新勾选`);
       return;
     }
     busy = true;
@@ -2606,7 +2616,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     busy = false;
     if (batchEl) batchEl.disabled = false;
     selectedIds.clear();
-    document.querySelectorAll('.x-eagle-check-on').forEach((el) => el.classList.remove('x-eagle-check-on'));
+    selectedTweets.clear();
+    document.querySelectorAll('.x-eagle-pick-on').forEach((el) => el.classList.remove('x-eagle-pick-on'));
     document.querySelectorAll('article.x-eagle-selected').forEach((el) => el.classList.remove('x-eagle-selected'));
     showToast(`批量推送完成：${ok} 条成功，${fail} 条失败${missing.length ? `，${missing.length} 条已失效` : ''}`, 4000);
     updateBatchButton();

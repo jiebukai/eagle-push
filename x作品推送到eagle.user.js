@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.23
+// @version      1.2.24
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2642,12 +2642,19 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     }
     const list = [];
     const missing = [];
-    ids.forEach((id) => {
+    for (let k = 0; k < ids.length; k += 1) {
+      const id = ids[k];
       // 勾选时已快照，这里优先用快照；兜底再查一次 tweetCache
       const tweet = selectedTweets.get(String(id)) || tweetCache.get(String(id));
-      if (tweet && buildTasks(tweet).length > 0) list.push({ id, tweet });
+      if (tweet && buildTasks(tweet).length > 0) {
+        list.push({ id, tweet });
+        continue;
+      }
+      // 时间线里勾选但没进缓存的，按 id 现取一次详情页
+      const fetched = await harvestTweetById(String(id));
+      if (fetched && buildTasks(fetched).length > 0) list.push({ id, tweet: fetched });
       else missing.push(id);
-    });
+    }
     if (list.length === 0) {
       showToast(`选中的 ${ids.length} 条没读到图/视频，滑动刷新页面后重新勾选`);
       return;

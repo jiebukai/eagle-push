@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.20
+// @version      1.2.21
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -190,6 +190,9 @@
     const list = (Array.isArray(legacy.extended_entities?.media) && legacy.extended_entities.media.length > 0)
       ? legacy.extended_entities.media
       : (Array.isArray(legacy.entities?.media) ? legacy.entities.media : []);
+    if (list.length > 0) return list;
+    // 新版 RSC 载荷（详情页首屏 HTML）把媒体单独放在 media_entities2，只有这里带 video_info
+    if (Array.isArray(node?.media_entities2) && node.media_entities2.length > 0) return node.media_entities2;
     return list;
   };
 
@@ -221,7 +224,12 @@
       const userResult = node?.core?.user_results?.result || node?.core?.user || null;
       const innerHandle = inner ? getScreenNameFromUserResult(inner?.core?.user_results?.result || inner?.core?.user) : '';
       const textLegacy = textSource?.legacy || {};
-      const hashtags = (Array.isArray(textLegacy.entities?.hashtags) ? textLegacy.entities.hashtags : [])
+      const textDetails = textSource?.details || {};
+      const textCounts = textSource?.counts || {};
+      const hashtags = [
+        ...(Array.isArray(textLegacy.entities?.hashtags) ? textLegacy.entities.hashtags : []),
+        ...(Array.isArray(textDetails.hashtag_entities) ? textDetails.hashtag_entities : [])
+      ]
         .map((tag) => String(tag?.text || '').trim()).filter(Boolean);
 
       return {
@@ -229,15 +237,15 @@
         screenName: getScreenNameFromUserResult(userResult),
         displayName: getDisplayNameFromUserResult(userResult),
         userId: String(userResult?.rest_id || textLegacy.user_id_str || ''),
-        createdAt: String(textLegacy.created_at || ''),
-        fullText: String(textLegacy.full_text || textSource?.text || ''),
+        createdAt: String(textLegacy.created_at || (textDetails.created_at_ms ? new Date(textDetails.created_at_ms).toISOString() : '')),
+        fullText: String(textLegacy.full_text || textDetails.full_text || textSource?.text || ''),
         hashtags,
         counts: {
-          likes: textLegacy.favorite_count ?? '',
-          bookmarks: textLegacy.bookmark_count ?? '',
-          replies: textLegacy.reply_count ?? '',
-          retweets: textLegacy.retweet_count ?? '',
-          quotes: textLegacy.quote_count ?? '',
+          likes: textLegacy.favorite_count ?? textCounts.favorite_count ?? '',
+          bookmarks: textLegacy.bookmark_count ?? textCounts.bookmark_count ?? '',
+          replies: textLegacy.reply_count ?? textCounts.reply_count ?? '',
+          retweets: textLegacy.retweet_count ?? textCounts.retweet_count ?? '',
+          quotes: textLegacy.quote_count ?? textCounts.quote_count ?? '',
           views: String(textSource?.views?.count || '')
         },
         media,
@@ -2640,17 +2648,18 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
    * 详情页顶部的焦点推文不一定在 [role="article"] 里（新版是独立大卡片），
    * 用操作栏容器反查，按 URL 里的 status id 注入。
    */
+  let lastFocusGroupCount = -1;
   const injectDetailFocusTweet = () => {
     if (!isStatusDetailPage()) return;
     const id = getCurrentTweetId();
     if (!id) return;
     if (document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`)) return;
     const bars = document.querySelectorAll('[role="group"]');
-    if (!bars.length) {
-      console.info('[x-eagle] 详情页没有 [role="group"]，无法定位操作栏');
-      return;
+    if (!bars.length) return;
+    if (bars.length !== lastFocusGroupCount) {
+      lastFocusGroupCount = bars.length;
+      console.info(`[x-eagle] 详情页 [role="group"] 共 ${bars.length} 个`);
     }
-    console.info(`[x-eagle] 详情页 [role="group"] 共 ${bars.length} 个`);
     for (const bar of bars) {
       if (bar.querySelector('.x-eagle-inline')) continue;
       if (!bar.querySelector('[data-engagement-action="reply"], [data-testid="reply"]')) continue;

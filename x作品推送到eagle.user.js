@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.14
+// @version      1.2.15
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2402,7 +2402,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   const findActionBarHost = (article) => {
     const anchor = article.querySelector('[data-testid="reply"]') ||
       article.querySelector('[data-testid="retweet"]') ||
-      article.querySelector('[data-testid="like"]');
+      article.querySelector('[data-testid="like"]') ||
+      article.querySelector('[data-engagement-action="reply"]') ||
+      article.querySelector('[data-engagement-action="retweet"]') ||
+      article.querySelector('[data-engagement-action="like"]');
     if (!anchor) return null;
     const bar = anchor.closest('div[role="group"]');
     if (bar) {
@@ -2551,6 +2554,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   const collectTweetArticles = () => {
     const standard = document.querySelectorAll('article[data-testid="tweet"]');
     if (standard.length) return standard;
+    const roleArticles = document.querySelectorAll('[role="article"]');
+    if (roleArticles.length) return roleArticles;
     return [...document.querySelectorAll('article')].filter(
       (a) => a.querySelector('[role="group"]') && !(a.parentElement && a.parentElement.closest('article'))
     );

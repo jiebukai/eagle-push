@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.1.1
+// @version      1.2.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -71,6 +71,8 @@
     authorAsTag: false,
     authorAsFolder: false,
     inlinePush: true,
+    pushedBadge: true,
+    batchPush: true,
     enableShortcuts: true,
     shortcutPush: 's',
     shortcutDownload: 'm',
@@ -1114,6 +1116,12 @@
 .x-eagle-inline:hover{color:#1d9bf0;background:rgba(29,155,240,0.12);}
 .x-eagle-inline-busy{color:#1d9bf0;opacity:0.6;pointer-events:none;}
 .x-eagle-inline svg{width:20px;height:20px;fill:currentColor;pointer-events:none;}
+.x-eagle-inline-pushed{color:#00ba7c;}
+.x-eagle-inline-pushed:hover{color:#00ba7c;background:rgba(0,186,124,0.12);}
+.x-eagle-inline-pushed::after{content:"已推";font-size:9px;line-height:1;margin-left:2px;font-family:sans-serif;}
+.x-eagle-batch{position:fixed;right:24px;bottom:170px;z-index:2147483300;display:none;align-items:center;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(29,155,240,0.92);color:#fff;font-size:12.5px;line-height:1;font-family:sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,0.3);}
+.x-eagle-batch:hover{background:#1d9bf0;}
+.x-eagle-batch[disabled]{opacity:0.6;cursor:default;}
 `;
     document.head.appendChild(style);
   };
@@ -1552,6 +1560,23 @@
         inlineObserver = null;
         document.querySelectorAll('.x-eagle-inline').forEach((el) => el.remove());
         document.querySelectorAll('article').forEach((el) => { delete el.dataset.xEagleInline; });
+      }
+    }));
+    switchRow.appendChild(makeCheck('已推送徽标（推过的作品按钮变绿并标「已推」）', config.pushedBadge !== false, (value) => {
+      config.pushedBadge = value;
+      document.querySelectorAll('.x-eagle-inline[data-xeagle-tweetid]').forEach((el) => {
+        const pushed = loadPushedIds().has(String(el.dataset.xeagleTweetid));
+        el.classList.toggle('x-eagle-inline-pushed', value && pushed);
+      });
+    }));
+    switchRow.appendChild(makeCheck('批量推送按钮（时间线右下角）', config.batchPush !== false, (value) => {
+      config.batchPush = value;
+      if (value) {
+        ensureBatchButton();
+        updateBatchButton();
+      } else if (batchEl) {
+        batchEl.remove();
+        batchEl = null;
       }
     }));
     body.appendChild(switchRow);
@@ -2394,6 +2419,38 @@
     return cell && cell.parentElement ? cell : null;
   };
 
+  const PUSHED_KEY = 'xPushedIds';
+  const PUSHED_MAX = 3000;
+  let pushedIds = null;
+  const loadPushedIds = () => {
+    if (pushedIds) return pushedIds;
+    try {
+      const raw = GM_getValue(PUSHED_KEY, []);
+      pushedIds = new Set(Array.isArray(raw) ? raw.map(String) : []);
+    } catch (err) {
+      pushedIds = new Set();
+    }
+    return pushedIds;
+  };
+  const persistPushedIds = () => {
+    try {
+      GM_setValue(PUSHED_KEY, Array.from(loadPushedIds()).slice(-PUSHED_MAX));
+    } catch (err) {
+      log.debug('persistPushedIds failed', err);
+    }
+  };
+  const markPushed = (id) => {
+    if (!id) return;
+    loadPushedIds().add(String(id));
+    persistPushedIds();
+    if (config.pushedBadge === false) return;
+    try {
+      document.querySelectorAll(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`).forEach((el) => el.classList.add('x-eagle-inline-pushed'));
+    } catch (err) {
+      log.debug('markPushed dom failed', err);
+    }
+  };
+
   const attachInlineButton = (article) => {
     try {
       if (article.dataset[INLINE_MARK] === 'on') return;
@@ -2410,6 +2467,7 @@
         pushFromArticle(article, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
       });
       host.appendChild(btn);
+      if (config.pushedBadge !== false && loadPushedIds().has(String(id))) btn.classList.add('x-eagle-inline-pushed');
       article.dataset[INLINE_MARK] = 'on';
       if (handle) log.debug('inline button attached', id, handle);
     } catch (err) {
@@ -2424,11 +2482,89 @@
         showToast('❌ 没读到这条作品的数据，滚动刷新一下再试');
         return;
       }
-      await pushTweet(resolved.tweet);
+      const result = await pushTweet(resolved.tweet);
+      if (result && (result.saved > 0 || result.skipped > 0)) markPushed(id);
     } catch (err) {
       log.error('inline push failed', err);
       showToast(`❌ 推送出错：${String((err && err.message) || err)}`, 8000);
     }
+  };
+
+  let batchEl = null;
+  const collectBatchTargets = () => {
+    const out = [];
+    try {
+      document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
+        try {
+          const { id } = readStatusLink(article);
+          if (!id) return;
+          const cached = tweetCache.get(id);
+          if (!cached || buildTasks(cached).length === 0) return;
+          out.push({ id, tweet: cached });
+        } catch (err) {
+          // 单条解析异常不影响整批
+        }
+      });
+    } catch (err) {
+      log.debug('collectBatchTargets failed', err);
+    }
+    return out;
+  };
+
+  const runBatchPush = async () => {
+    if (busy) return;
+    const targets = collectBatchTargets();
+    if (targets.length === 0) {
+      showToast('当前可见作品里没有可推送的图片/视频');
+      return;
+    }
+    const list = targets.slice(0, 30);
+    busy = true;
+    let ok = 0;
+    let fail = 0;
+    if (batchEl) batchEl.disabled = true;
+    for (let i = 0; i < list.length; i += 1) {
+      showToast(`批量推送中（${i + 1}/${list.length}）...`, 60000);
+      try {
+        const result = await pushTweet(list[i].tweet);
+        if (result && (result.saved > 0 || result.skipped > 0)) {
+          markPushed(list[i].id);
+          ok += 1;
+        } else {
+          fail += 1;
+        }
+      } catch (err) {
+        fail += 1;
+        log.warn('batch push failed', err);
+      }
+    }
+    busy = false;
+    if (batchEl) batchEl.disabled = false;
+    showToast(`批量推送完成：${ok} 条成功，${fail} 条失败`, 8000);
+    updateBatchButton();
+  };
+
+  const ensureBatchButton = () => {
+    if (config.batchPush === false) return;
+    if (batchEl && document.body.contains(batchEl)) return;
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'x-eagle-batch';
+    el.textContent = '批量推送';
+    el.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      runBatchPush();
+    });
+    document.body.appendChild(el);
+    batchEl = el;
+  };
+
+  const updateBatchButton = () => {
+    if (!batchEl) return;
+    const n = collectBatchTargets().length;
+    batchEl.style.display = n > 0 ? '' : 'none';
+    batchEl.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
   };
 
   const scanInlineButtons = () => {
@@ -2440,6 +2576,8 @@
       return;
     }
     articles.forEach(attachInlineButton);
+    ensureBatchButton();
+    updateBatchButton();
   };
 
   const scheduleInlineScan = () => {

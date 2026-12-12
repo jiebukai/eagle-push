@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.24
+// @version      1.2.25
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -185,15 +185,20 @@
     }
   };
 
+  // 新版 RSC 载荷里 legacy.entities.media 只剩 expanded_url（残缺），完整媒体（带 media_url_https / video_info）
+  // 只在 media_entities2，所以按「谁更完整」挑，而不是按顺序取第一个非空。
   const mediaOf = (node) => {
     const legacy = node?.legacy || {};
-    const list = (Array.isArray(legacy.extended_entities?.media) && legacy.extended_entities.media.length > 0)
-      ? legacy.extended_entities.media
-      : (Array.isArray(legacy.entities?.media) ? legacy.entities.media : []);
-    if (list.length > 0) return list;
-    // 新版 RSC 载荷（详情页首屏 HTML）把媒体单独放在 media_entities2，只有这里带 video_info
-    if (Array.isArray(node?.media_entities2) && node.media_entities2.length > 0) return node.media_entities2;
-    return list;
+    const extended = Array.isArray(legacy.extended_entities?.media) ? legacy.extended_entities.media : [];
+    const entities = Array.isArray(legacy.entities?.media) ? legacy.entities.media : [];
+    const entities2 = Array.isArray(node?.media_entities2) ? node.media_entities2 : [];
+    const complete = (list) => list.filter((m) => m && (m.media_url_https || m.video_info));
+    const pick = complete(extended).length > 0 ? complete(extended)
+      : complete(entities2).length > 0 ? complete(entities2)
+        : complete(entities).length > 0 ? complete(entities)
+          : [];
+    if (pick.length > 0) return pick;
+    return extended.length > 0 ? extended : (entities2.length > 0 ? entities2 : entities);
   };
 
   /**

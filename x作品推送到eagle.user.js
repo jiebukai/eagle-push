@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.8
+// @version      1.2.9
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2159,9 +2159,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const pushBtn = makeButton(busy ? '推送中...' : '存当前作品到 Eagle', 'x-eagle-primary', async () => {
       if (busy) return;
       busy = true;
-      renderPanel();
       try {
+        renderPanel();
         await pushCurrentToEagle();
+      } catch (err) {
+        showToast(`❌ 推送出错：${String((err && err.message) || err)}`, 8000);
       } finally {
         busy = false;
         renderPanel();
@@ -2175,11 +2177,16 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         showToast('先勾选作品：每条作品操作栏最左侧的圆点', 4000);
         return;
       }
-      if (busy) return;
+      if (busy) {
+        showToast('正在处理中，请稍候', 2000);
+        return;
+      }
       busy = true;
-      renderPanel();
       try {
+        renderPanel();
         await runBatchPush();
+      } catch (err) {
+        showToast(`❌ 批量推送出错：${String((err && err.message) || err)}`, 8000);
       } finally {
         busy = false;
         renderPanel();
@@ -2478,7 +2485,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const runBatchPush = async () => {
-    if (busy) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
       showToast('先点每条作品操作栏最左侧的「✓」选中，再批量推送');

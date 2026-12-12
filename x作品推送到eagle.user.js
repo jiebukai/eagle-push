@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.0
+// @version      1.2.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1041,7 +1041,7 @@
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
-.x-eagle-fab{position:fixed;z-index:2147483000;width:44px;height:44px;border-radius:50%;border:none;background:#1d9bf0;color:#fff;font-size:12px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;box-shadow:0 4px 12px rgba(29,155,240,0.4);font-family:sans-serif;}
+.x-eagle-fab{position:fixed;z-index:2147483000;width:44px;height:44px;padding:0;border-radius:50%;border:none;background:#1d9bf0;color:#fff;font-size:11.5px;line-height:1;display:flex;align-items:center;justify-content:center;text-align:center;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;box-shadow:0 4px 12px rgba(29,155,240,0.4);font-family:sans-serif;}
 .x-eagle-fab:active{cursor:grabbing;}
 .x-eagle-card{position:fixed;z-index:2147483000;width:372px;max-width:calc(100vw - 32px);box-sizing:border-box;overflow-y:auto;background:rgba(21,32,43,0.97);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:18px;color:#fff;font-size:13.5px;font-family:sans-serif;box-shadow:0 10px 32px rgba(0,0,0,0.45);}
 .x-eagle-title{margin:0 0 14px;font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}

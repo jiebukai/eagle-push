@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.0
+// @version      1.3.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -734,7 +734,7 @@
 
   const NAME_EXTRACTORS = {
     '发布时间': (tweet) => formatTime(tweet?.createdAt),
-    '作者昵称': (tweet) => tweetAuthor(tweet),
+    '作者昵称': (tweet) => tweetDisplayName(tweet) || tweetAuthor(tweet),
     '作品标题': (tweet) => tweetTitle(tweet) || getTweetId(tweet),
     '作品ID': (tweet) => getTweetId(tweet),
     '作品描述': (tweet) => tweetDesc(tweet),
@@ -1722,9 +1722,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const folderNameSelect = document.createElement('select');
     folderNameSelect.className = 'x-eagle-input';
     [
-      ['display', '作者昵称（如 空镜Titanium）'],
-      ['handle', '账号（如 kjtitanium_）'],
-      ['both', '昵称@账号（如 空镜Titanium@kjtitanium_）']
+      ['display', '作者昵称'],
+      ['handle', '账号'],
+      ['both', '昵称@账号']
     ].forEach(([value, label]) => {
       const option = document.createElement('option');
       option.value = value;

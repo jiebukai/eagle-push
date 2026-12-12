@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.19
+// @version      1.2.20
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2645,9 +2645,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const id = getCurrentTweetId();
     if (!id) return;
     if (document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`)) return;
-    const main = document.querySelector('[role="main"]');
-    if (!main) return;
-    const bars = main.querySelectorAll('[role="group"]');
+    const bars = document.querySelectorAll('[role="group"]');
     if (!bars.length) {
       console.info('[x-eagle] 详情页没有 [role="group"]，无法定位操作栏');
       return;
@@ -2660,7 +2658,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       if (rect.width <= 0 || rect.height <= 0) continue;
       const btn = buildInlineButton();
       btn.dataset.xeagleTweetid = id;
-      const container = bar.closest('[role="article"]') || bar.parentElement || main;
+      const container = bar.closest('[role="article"]') || bar.parentElement || document.body;
       btn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -2668,7 +2666,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         btn.classList.add('x-eagle-inline-busy');
         pushFromArticle(container, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
       });
-      bar.appendChild(btn);
+      const host = findActionBarHost(bar);
+      if (host) host.insertBefore(btn, host.lastElementChild);
+      else bar.appendChild(btn);
       console.info('[x-eagle] 详情页焦点推文已补注入');
       return;
     }

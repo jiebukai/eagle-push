@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.16
+// @version      1.2.17
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -302,6 +302,9 @@
         try {
           const input = args[0];
           const url = typeof input === 'string' ? input : String((input && input.url) || '');
+          if (url && /graphql|TweetDetail/i.test(url)) {
+            console.info('[x-eagle] fetch:', url.slice(0, 200));
+          }
           if (isTweetApiUrl(url)) {
             console.info('[x-eagle] 拦截 graphql：', url);
             promise.then((res) => {
@@ -326,7 +329,11 @@
       const origSend = XHR.prototype.send;
       XHR.prototype.open = function (method, url, ...rest) {
         try {
-          this.__xEagleWatch = isTweetApiUrl(String(url || ''));
+          const xhrUrl = String(url || '');
+          if (/graphql|TweetDetail/i.test(xhrUrl)) {
+            console.info('[x-eagle] xhr:', xhrUrl.slice(0, 200));
+          }
+          this.__xEagleWatch = isTweetApiUrl(xhrUrl);
         } catch (err) { /* noop */ }
         return origOpen.call(this, method, url, ...rest);
       };
@@ -2563,9 +2570,42 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       (a) => a.querySelector('[role="group"]') && !(a.parentElement && a.parentElement.closest('article'))
     );
   };
+  /**
+   * 详情页顶部的焦点推文不一定在 [role="article"] 里（新版是独立大卡片），
+   * 用操作栏容器反查，按 URL 里的 status id 注入。
+   */
+  const injectDetailFocusTweet = () => {
+    if (!isStatusDetailPage()) return;
+    const id = getCurrentTweetId();
+    if (!id) return;
+    if (document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`)) return;
+    const main = document.querySelector('[role="main"]');
+    if (!main) return;
+    for (const bar of main.querySelectorAll('div[role="group"]')) {
+      if (bar.querySelector('.x-eagle-inline')) continue;
+      if (!bar.querySelector('[data-engagement-action="reply"], [data-testid="reply"]')) continue;
+      const rect = bar.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const btn = buildInlineButton();
+      btn.dataset.xeagleTweetid = id;
+      const container = bar.closest('[role="article"]') || bar.parentElement || main;
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (btn.classList.contains('x-eagle-inline-busy')) return;
+        btn.classList.add('x-eagle-inline-busy');
+        pushFromArticle(container, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
+      });
+      bar.appendChild(btn);
+      console.info('[x-eagle] 详情页焦点推文已补注入');
+      return;
+    }
+  };
+
   const scanInlineButtons = () => {
     const articles = collectTweetArticles();
     articles.forEach(attachInlineButton);
+    injectDetailFocusTweet();
     const injectedCount = document.querySelectorAll('.x-eagle-inline').length;
     if (articles.length !== lastScanCount) {
       lastScanCount = articles.length;

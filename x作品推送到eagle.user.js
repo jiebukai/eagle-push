@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.7
+// @version      1.2.8
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2186,7 +2186,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       }
     });
     batchBtn.classList.add('x-eagle-batch-inline');
-    batchBtn.disabled = busy || batchCount === 0;
+    batchBtn.disabled = busy;
     if (config.batchPush === false) batchBtn.style.display = 'none';
     rowAction.appendChild(batchBtn);
     eagleBox.appendChild(rowAction);
@@ -2529,7 +2529,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (!btn) return;
     const n = selectedIds.size;
     btn.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
-    btn.disabled = n === 0;
   };
 
   const scanInlineButtons = () => {

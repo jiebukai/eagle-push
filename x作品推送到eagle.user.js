@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.10
+// @version      1.2.11
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2086,6 +2086,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     sub.textContent = tweet
       ? `@${tweetAuthor(tweet) || '未知作者'} · ${mediaCount === 0 ? '无媒体' : (isVideoTweet(tweet) ? '视频/GIF' : `图集 ${mediaCount} 张`)}`
       : (getCurrentTweetId() ? '没读到作品数据，请刷新后重试' : '打开作品详情页（地址栏含 /status/）再推送');
+    sub.textContent += ` · v${GM_info.script.version}`;
     cardEl.appendChild(sub);
 
     // Eagle 目标
@@ -2447,9 +2448,15 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     try {
       if (article.dataset[INLINE_MARK] === 'on') return;
       const host = findActionBarHost(article);
-      if (!host) return;
+      if (!host) {
+        console.warn('[x-eagle] 未找到操作栏，跳过注入', article);
+        return;
+      }
       const { handle, id } = readStatusLink(article);
-      if (!id) return;
+      if (!id) {
+        console.warn('[x-eagle] 未读到作品 id，跳过注入', article);
+        return;
+      }
       const btn = buildInlineButton();
       btn.addEventListener('click', (ev) => {
         ev.preventDefault();
@@ -2646,6 +2653,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const init = () => {
+    console.info(`[x-eagle] v${GM_info.script.version} 已加载，开始注入内联按钮`);
     injectStyle();
     setupFab();
     setupInlineButtons();

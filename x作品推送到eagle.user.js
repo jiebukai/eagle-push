@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.2
+// @version      1.2.3
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1982,27 +1982,30 @@
       // 每条完成都刷新进度：Eagle 侧慢/超时时用户能看到在动，而不是像「卡死」
       showToast(`正在推送到 Eagle（${done}/${tasks.length}）...`, 60000);
     }
-    // 收尾统一确认：等 Eagle 把提交的素材真正写进库（图集多图时避免「全成功但库里没有」）
-    if (committed.length > 0) {
-      showToast(`已提交，等待 Eagle 入库确认（${committed.length} 个文件）...`, 120000);
-      const indexed = await eagle.waitUntilAllIndexed(committed, { timeoutMs: 90000, intervalMs: 900 });
-      if (!indexed) unconfirmed += committed.length;
-    }
     const parts = [];
     if (saved > 0) parts.push(`${saved} 成功`);
     if (skipped > 0) parts.push(`${skipped} 跳过`);
     if (failed > 0) parts.push(`${failed} 失败`);
-    if (unconfirmed > 0) parts.push(`${unconfirmed} 待确认入库`);
     if (failed > 0 && saved === 0) {
       showToast(`❌ 推送失败：${firstError || '未知原因'}`, 10000);
     } else if (failed > 0) {
       showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
-    } else if (unconfirmed > 0) {
-      showToast(`⚠️ 已提交到 Eagle：${parts.join('，')}；超过 30 秒还没入库，请到 Eagle 里确认`, 10000);
     } else {
-      showToast(`✅ 已推送到 Eagle：${parts.join('，')}`, 8000);
+      showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 6000);
     }
-    return { ok: failed === 0, saved, skipped, failed, unconfirmed };
+    // 入库确认改到后台：Eagle 的下载与入库在它自己进程里排队，提交完就已经算交付，
+    // 再同步干等只会让界面卡住几十秒。确认结果以 toast 补发，不影响已提交的文件。
+    if (committed.length > 0) {
+      const pending = committed.slice();
+      const pendingCount = pending.length;
+      eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
+        .then((ok) => {
+          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 4000);
+          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 5000);
+        })
+        .catch(() => {});
+    }
+    return { ok: failed === 0, saved, skipped, failed, unconfirmed: 0 };
   };
 
   const pushCurrentToEagle = async () => {
@@ -2521,6 +2524,8 @@
   const collectBatchTargets = () => {
     const out = [];
     try {
+      // 详情页是「单条作品」的上下文，下面列的全是回复，批量推没有意义 —— 直接不给
+      if (/\/status\/\d+/.test(location.pathname)) return out;
       document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
         try {
           const { id } = readStatusLink(article);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.17
+// @version      1.2.18
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -147,7 +147,8 @@
     }
   };
 
-  const TWEET_API_PATTERN = /\/i\/api\/graphql\/[^/]+\//;
+  // 新版前端请求域从 x.com/i/api 换成 api.x.com，前缀不能写死
+  const TWEET_API_PATTERN = /\/(?:i\/api\/)?graphql\/[^/]+\//;
   const TWEET_API_OPS = /(TweetDetail|TweetResultByRestId|UserTweets|UserTweetsAndReplies|UserMedia|UserLikes|Bookmarks|HomeTimeline|HomeLatestTimeline|HomeTimelineRelease)/;
 
   const isTweetApiUrl = (url) => TWEET_API_PATTERN.test(url) && TWEET_API_OPS.test(url);
@@ -282,6 +283,26 @@
       harvestTweets(JSON.parse(text));
     } catch (err) {
       log.debug('harvestJsonText failed', err);
+    }
+  };
+
+  /**
+   * 新版前端详情页可能完全不走 graphql（数据 SSR 内嵌在 #__INITIAL_STATE__），
+   * 此时 hook 一次都拦不到，只能从页面自带的初始状态里捞。
+   */
+  const harvestInitialState = () => {
+    try {
+      const boot = document.getElementById('__INITIAL_STATE__');
+      if (!boot || !boot.textContent) return;
+      const text = boot.textContent;
+      if (text.length > 12 * 1024 * 1024) return;
+      const json = JSON.parse(text);
+      const out = new Map();
+      collectTweets(json, out, 0);
+      out.forEach((tweet) => cacheTweet(tweet));
+      if (out.size) console.info(`[x-eagle] 初始状态解析到 ${out.size} 条推文数据`);
+    } catch (err) {
+      log.debug('harvestInitialState failed', err);
     }
   };
 
@@ -2581,7 +2602,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`)) return;
     const main = document.querySelector('[role="main"]');
     if (!main) return;
-    for (const bar of main.querySelectorAll('div[role="group"]')) {
+    for (const bar of main.querySelectorAll('[role="group"]')) {
       if (bar.querySelector('.x-eagle-inline')) continue;
       if (!bar.querySelector('[data-engagement-action="reply"], [data-testid="reply"]')) continue;
       const rect = bar.getBoundingClientRect();
@@ -2724,6 +2745,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   const init = () => {
     console.info(`[x-eagle] v${GM_info.script.version} 已加载，开始注入内联按钮`);
     injectStyle();
+    harvestInitialState();
     setupFab();
     setupInlineButtons();
     registerHotkeys();

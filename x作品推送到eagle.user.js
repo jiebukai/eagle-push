@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.18
+// @version      1.2.19
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -303,6 +303,51 @@
       if (out.size) console.info(`[x-eagle] 初始状态解析到 ${out.size} 条推文数据`);
     } catch (err) {
       log.debug('harvestInitialState failed', err);
+    }
+  };
+
+  /**
+   * 新版详情页既不请求 TweetDetail，也不留 __INITIAL_STATE__，
+   * 推文数据（含视频 variants）只存在于首屏 HTML 的 RSC 流式载荷里：
+   *   <script data-tsr-stream-part>$$R[36]={kind:0,value:"{\"data\":{\"tweet_result_by_rest_id\":...}}"}
+   * 用同源请求重取一次 HTML，把每段 value:"..." 反转义后交给 collectTweets。
+   */
+  const harvestFromHtml = () => {
+    try {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: location.href,
+        headers: { 'x-twitter-client-language': 'en' },
+        onload: (res) => {
+          try {
+            if (!res || res.status !== 200 || !res.responseText) return;
+            const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
+            const parts = doc.querySelectorAll('script[data-tsr-stream-part]');
+            let got = 0;
+            parts.forEach((part) => {
+              const code = part.textContent || '';
+              const re = /value:"((?:[^"\\]|\\.)*)"/g;
+              let m = re.exec(code);
+              while (m) {
+                try {
+                  const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
+                  const out = new Map();
+                  collectTweets(obj, out, 0);
+                  out.forEach((tweet) => { cacheTweet(tweet); got += 1; });
+                } catch (err) { /* 单段解析失败不影响其它段 */ }
+                m = re.exec(code);
+              }
+            });
+            if (got) console.info(`[x-eagle] HTML 载荷解析到 ${got} 条推文数据`);
+            else console.info('[x-eagle] HTML 载荷里没解析到推文');
+          } catch (err) {
+            log.debug('harvestFromHtml parse failed', err);
+          }
+        },
+        onerror: () => { log.debug('harvestFromHtml request failed'); },
+      });
+    } catch (err) {
+      log.debug('harvestFromHtml failed', err);
     }
   };
 
@@ -2602,7 +2647,13 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`)) return;
     const main = document.querySelector('[role="main"]');
     if (!main) return;
-    for (const bar of main.querySelectorAll('[role="group"]')) {
+    const bars = main.querySelectorAll('[role="group"]');
+    if (!bars.length) {
+      console.info('[x-eagle] 详情页没有 [role="group"]，无法定位操作栏');
+      return;
+    }
+    console.info(`[x-eagle] 详情页 [role="group"] 共 ${bars.length} 个`);
+    for (const bar of bars) {
       if (bar.querySelector('.x-eagle-inline')) continue;
       if (!bar.querySelector('[data-engagement-action="reply"], [data-testid="reply"]')) continue;
       const rect = bar.getBoundingClientRect();
@@ -2746,6 +2797,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     console.info(`[x-eagle] v${GM_info.script.version} 已加载，开始注入内联按钮`);
     injectStyle();
     harvestInitialState();
+    if (isStatusDetailPage()) harvestFromHtml();
     setupFab();
     setupInlineButtons();
     registerHotkeys();

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.6
-// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
+// @version      1.2.7
+// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -26,7 +26,7 @@
  * ----
  * 这是 eagle-push 系列的第 4 个平台脚本（抖音 3.3.0 / 小红书 1.4.0 / 微博 1.3.0 之后的 X 版），
  * 复用同一套 Eagle 接口契约（v2/v1 自动探测、addFromURL + folderIds、按 url + 文件名查重），
- * UI 形态与小红书 1.4.0 一致：可拖动的悬浮按钮 + 卡片面板 + 选择目录/标签的弹层 + 快捷键 + 下载当前作品。
+ * UI 形态与小红书 1.4.0 一致：可拖动的悬浮按钮 + 卡片面板 + 选择目录/标签的弹层 + 快捷键。
  *
  * 与小红书脚本的差异只在「数据提取」一节：
  *   - 小红书从 window.__INITIAL_STATE__ 读 noteData；
@@ -75,7 +75,6 @@
     batchPush: true,
     enableShortcuts: true,
     shortcutPush: 's',
-    shortcutDownload: 'm',
     filenameFields: ['发布时间', '作者昵称', '作品标题', '作品ID'],
     // X 的图片走 pbs.twimg.com 参数化接口：orig=保持原格式取原图；jpeg/png/webp=转码
     imageFormat: 'orig'
@@ -1146,9 +1145,7 @@
 .x-eagle-inline-pushed{color:#00ba7c;}
 .x-eagle-inline-pushed:hover{color:#00ba7c;background:rgba(0,186,124,0.12);}
 .x-eagle-inline-pushed::after{content:"已推";font-size:9px;line-height:1;margin-left:2px;font-family:sans-serif;}
-.x-eagle-batch{position:fixed;right:24px;bottom:170px;z-index:2147483300;display:none;align-items:center;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(29,155,240,0.92);color:#fff;font-size:12.5px;line-height:1;font-family:sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,0.3);}
-.x-eagle-batch:hover{background:#1d9bf0;}
-.x-eagle-batch[disabled]{opacity:0.6;cursor:default;}
+.x-eagle-batch-inline[disabled]{opacity:0.5;cursor:default;}
 .x-eagle-pick{display:inline-flex;align-self:center;align-items:center;justify-content:center;width:24px;height:24px;margin-right:6px;border-radius:50%;border:1.5px solid #536471;background:transparent;color:transparent;font-size:13px;font-weight:700;line-height:1;font-family:sans-serif;cursor:pointer;-webkit-user-select:none;user-select:none;transition:background-color .15s ease,border-color .15s ease,color .15s ease;}
 .x-eagle-pick:hover{border-color:#1d9bf0;color:rgba(29,155,240,0.55);}
 .x-eagle-pick-on{background:#1d9bf0;border-color:#1d9bf0;color:#fff;}
@@ -1543,12 +1540,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     pushShortcut.placeholder = 'S / Ctrl+Shift+S';
     addField('推送快捷键', pushShortcut);
 
-    const downloadShortcut = document.createElement('input');
-    downloadShortcut.className = 'x-eagle-input';
-    downloadShortcut.value = config.shortcutDownload || 'm';
-    downloadShortcut.placeholder = 'M / Ctrl+Shift+M';
-    addField('下载快捷键', downloadShortcut);
-
     addHint('「目录」选中的文件夹就是推送目标：不勾「作者名为文件夹」时素材直接进这个文件夹，勾了则在它下面按作者名（@handle）找/建子文件夹。想按平台分开就选到对应平台的文件夹（如「图片/X」），脚本不会再自动猜测平台。');
 
     const switchRow = document.createElement('div');
@@ -1584,16 +1575,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     switchRow.appendChild(makeCheck('作者名为文件夹（没有则自动创建）', config.authorAsFolder === true, (value) => {
       config.authorAsFolder = value;
     }));
-    switchRow.appendChild(makeCheck('时间线内联推送按钮（每条作品操作栏上）', config.inlinePush !== false, (value) => {
-      config.inlinePush = value;
-      if (value) setupInlineButtons();
-      else if (inlineObserver) {
-        inlineObserver.disconnect();
-        inlineObserver = null;
-        document.querySelectorAll('.x-eagle-inline').forEach((el) => el.remove());
-        document.querySelectorAll('article').forEach((el) => { delete el.dataset.xEagleInline; });
-      }
-    }));
     switchRow.appendChild(makeCheck('已推送徽标（推过的作品按钮变绿并标「已推」）', config.pushedBadge !== false, (value) => {
       config.pushedBadge = value;
       document.querySelectorAll('.x-eagle-inline[data-xeagle-tweetid]').forEach((el) => {
@@ -1601,15 +1582,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         el.classList.toggle('x-eagle-inline-pushed', value && pushed);
       });
     }));
-    switchRow.appendChild(makeCheck('批量推送按钮（时间线右下角）', config.batchPush !== false, (value) => {
+    switchRow.appendChild(makeCheck('批量推送按钮', config.batchPush !== false, (value) => {
       config.batchPush = value;
-      if (value) {
-        ensureBatchButton();
-        updateBatchButton();
-      } else if (batchEl) {
-        batchEl.remove();
-        batchEl = null;
-      }
+      renderPanel();
     }));
     body.appendChild(switchRow);
 
@@ -1645,7 +1620,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       config.eagleURL = url;
       config.eagleToken = tokenInput.value.trim();
       config.shortcutPush = pushShortcut.value.trim() || 's';
-      config.shortcutDownload = downloadShortcut.value.trim() || 'm';
       config.imageFormat = imageFormat.value || 'orig';
       const fields = fieldsInput.value.split(/[,，]/).map((item) => item.trim()).filter((item) => NAME_FIELDS.includes(item));
       config.filenameFields = fields.length > 0 ? fields : [...DEFAULT_CONFIG.filenameFields];
@@ -2018,83 +1992,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     return pushTweet(resolved.tweet);
   };
 
-  const downloadViaGM = (url, name) => new Promise((resolve, reject) => {
-    GM_xmlhttpRequest({
-      method: 'GET',
-      url,
-      responseType: 'blob',
-      // 补 Referer / UA 恒开：twimg 部分档位缺头会 403
-      headers: eagle.buildDownloadHeaders(url) || {},
-      timeout: 120000,
-      onload: (res) => {
-        if (!(res.status >= 200 && res.status < 300)) {
-          reject(new Error(`HTTP ${res.status}`));
-          return;
-        }
-        let blob = res.response;
-        if (!(blob instanceof Blob)) blob = new Blob([res.response]);
-        resolve(blob);
-      },
-      onerror: () => reject(new Error('下载请求失败')),
-      ontimeout: () => reject(new Error('下载超时'))
-    });
-  });
-
-  const saveBlob = (blob, name) => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-  };
-
-  const fileExt = (task) => {
-    if (task.fileType === 'video') return 'mp4';
-    const match = String(task.url).match(/[?&]format=([a-z0-9]{2,5})/i);
-    return match ? match[1].toLowerCase() : 'jpg';
-  };
-
-  const downloadCurrent = async () => {
-    const resolved = await resolveTweet(2000);
-    const tweet = resolved.tweet;
-    if (!tweet) {
-      showToast('❌ 没读到作品数据，请刷新页面后重试');
-      return { ok: false };
-    }
-    const tasks = buildTasks(tweet);
-    if (tasks.length === 0) {
-      showToast('❌ 没有解析到可下载的图片/视频直链');
-      return { ok: false };
-    }
-    let saved = 0;
-    let failed = 0;
-    let firstError = '';
-    showToast(`正在下载（共 ${tasks.length} 个文件）...`, 60000);
-    for (const task of tasks) {
-      try {
-        const blob = await downloadViaGM(task.url, task.name);
-        saveBlob(blob, `${task.name}.${fileExt(task)}`);
-        saved += 1;
-        // 下载不经 Eagle、是浏览器直连 CDN，这才是风控敏感面：每 3 张歇 100ms 缓一缓
-        if (saved % 3 === 0) await sleep(100);
-      } catch (err) {
-        failed += 1;
-        firstError = firstError || String((err && err.message) || err);
-        log.error('download failed', task, err);
-      }
-    }
-    if (failed > 0 && saved === 0) {
-      showToast(`❌ 下载失败：${firstError || '未知原因'}`, 10000);
-    } else if (failed > 0) {
-      showToast(`⚠️ 下载完成：${saved} 成功，${failed} 失败；失败原因：${firstError || '未知'}`, 10000);
-    } else {
-      showToast(`✅ 下载完成：${saved} 个文件`, 8000);
-    }
-    return { ok: failed === 0 };
-  };
-
   // ╔════════════════════════════════════════════════════════════╗
   // ║ 10. 悬浮按钮 + 卡片                                        ║
   // ╚════════════════════════════════════════════════════════════╝
@@ -2256,7 +2153,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     rowAuthor.appendChild(tagToggle);
     eagleBox.appendChild(rowAuthor);
 
-    // 第三行：存当前作品到 Eagle / 下载当前作品
+    // 第三行：存当前作品到 Eagle / 批量推送（勾选的作品）
     const rowAction = document.createElement('div');
     rowAction.className = 'x-eagle-row';
     const pushBtn = makeButton(busy ? '推送中...' : '存当前作品到 Eagle', 'x-eagle-primary', async () => {
@@ -2272,19 +2169,26 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     });
     pushBtn.disabled = busy;
     rowAction.appendChild(pushBtn);
-    const downloadBtn = makeButton(busy ? '处理中...' : '下载当前作品', 'x-eagle-mini', async () => {
+    const batchCount = selectedIds.size;
+    const batchBtn = makeButton(batchCount ? `批量推送 (${batchCount})` : '批量推送', 'x-eagle-mini', async () => {
+      if (!selectedIds.size) {
+        showToast('先勾选作品：每条作品操作栏最左侧的圆点', 4000);
+        return;
+      }
       if (busy) return;
       busy = true;
       renderPanel();
       try {
-        await downloadCurrent();
+        await runBatchPush();
       } finally {
         busy = false;
         renderPanel();
       }
     });
-    downloadBtn.disabled = busy;
-    rowAction.appendChild(downloadBtn);
+    batchBtn.classList.add('x-eagle-batch-inline');
+    batchBtn.disabled = busy || batchCount === 0;
+    if (config.batchPush === false) batchBtn.style.display = 'none';
+    rowAction.appendChild(batchBtn);
     eagleBox.appendChild(rowAction);
 
     // 第四行：设置 / 详细信息
@@ -2573,13 +2477,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     }
   };
 
-  let batchEl = null;
-
   const runBatchPush = async () => {
     if (busy) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
-      showToast('先点每条作品右侧的「✓」选中，再批量推送');
+      showToast('先点每条作品操作栏最左侧的「✓」选中，再批量推送');
       return;
     }
     const list = [];
@@ -2597,7 +2499,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     busy = true;
     let ok = 0;
     let fail = 0;
-    if (batchEl) batchEl.disabled = true;
     for (let i = 0; i < list.length; i += 1) {
       showToast(`批量推送中（${i + 1}/${list.length}）...`, 60000);
       try {
@@ -2614,7 +2515,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       }
     }
     busy = false;
-    if (batchEl) batchEl.disabled = false;
     selectedIds.clear();
     selectedTweets.clear();
     document.querySelectorAll('.x-eagle-pick-on').forEach((el) => el.classList.remove('x-eagle-pick-on'));
@@ -2623,28 +2523,13 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     updateBatchButton();
   };
 
-  const ensureBatchButton = () => {
-    if (config.batchPush === false) return;
-    if (batchEl && document.body.contains(batchEl)) return;
-    const el = document.createElement('button');
-    el.type = 'button';
-    el.className = 'x-eagle-batch';
-    el.textContent = '批量推送';
-    el.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      runBatchPush();
-    });
-    document.body.appendChild(el);
-    batchEl = el;
-  };
-
+  // 批量推送按钮已搬进卡片面板（替代原「下载当前作品」位置），不再有右下角悬浮按钮
   const updateBatchButton = () => {
-    if (!batchEl) return;
-    // v1.2.5：读的是勾选集合而不是当前 DOM，滚动虚拟化掉旧推文也不会让按钮消失
+    const btn = document.querySelector('.x-eagle-batch-inline');
+    if (!btn) return;
     const n = selectedIds.size;
-    batchEl.style.display = n > 0 ? 'inline-flex' : 'none';
-    batchEl.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
+    btn.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
+    btn.disabled = n === 0;
   };
 
   const scanInlineButtons = () => {
@@ -2656,7 +2541,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       return;
     }
     articles.forEach(attachInlineButton);
-    ensureBatchButton();
     updateBatchButton();
   };
 
@@ -2727,11 +2611,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (config.shortcutPush) {
       hotkeyDisposers.push(addHotkey(config.shortcutPush, () => {
         pushCurrentToEagle().then();
-      }));
-    }
-    if (config.shortcutDownload) {
-      hotkeyDisposers.push(addHotkey(config.shortcutDownload, () => {
-        downloadCurrent().then();
       }));
     }
   };

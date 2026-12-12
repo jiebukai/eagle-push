@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.4
+// @version      1.2.5
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1149,6 +1149,11 @@
 .x-eagle-batch{position:fixed;right:24px;bottom:170px;z-index:2147483300;display:none;align-items:center;height:32px;padding:0 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(29,155,240,0.92);color:#fff;font-size:12.5px;line-height:1;font-family:sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,0.3);}
 .x-eagle-batch:hover{background:#1d9bf0;}
 .x-eagle-batch[disabled]{opacity:0.6;cursor:default;}
+.x-eagle-check{display:inline-flex;align-self:center;align-items:center;justify-content:center;width:24px;height:24px;margin-left:6px;border-radius:50%;border:1.5px solid #536471;background:transparent;color:transparent;font-size:13px;font-weight:700;line-height:1;font-family:sans-serif;cursor:pointer;-webkit-user-select:none;user-select:none;transition:background-color .15s ease,border-color .15s ease,color .15s ease;}
+.x-eagle-check:hover{border-color:#1d9bf0;color:rgba(29,155,240,0.55);}
+.x-eagle-check-on{background:#1d9bf0;border-color:#1d9bf0;color:#fff;}
+.x-eagle-check-on:hover{background:#1a8cd8;border-color:#1a8cd8;color:#fff;}
+article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-radius:12px;}
 `;
     document.head.appendChild(style);
   };
@@ -2407,6 +2412,11 @@
   let inlineObserver = null;
   let inlineScanTimer = null;
 
+  /** v1.2.5：勾选式批量的选中集合，纯内存、不依赖当前可见列表，所以滚动不会丢 */
+  const selectedIds = new Set();
+  /** 详情页是「单条作品」的上下文，下面列的全是回复，批量推没有意义 */
+  const isStatusDetailPage = () => /\/status\/\d+/.test(location.pathname);
+
   const buildInlineButton = () => {
     const wrap = document.createElement('div');
     wrap.setAttribute('role', 'button');
@@ -2415,6 +2425,36 @@
     wrap.className = 'x-eagle-inline';
     wrap.innerHTML = INLINE_SVG;
     return wrap;
+  };
+
+  /**
+   * v1.2.5：每条作品一个独立勾选按钮。勾上只是「加入待推送清单」，不发请求；
+   * 右下角的「批量推送 (N)」读的是 selectedIds，所以滚动把旧推文虚拟化掉也不会消失。
+   */
+  const buildCheckButton = (id, article) => {
+    const el = document.createElement('span');
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', '选中以便批量推送');
+    el.title = '选中以便批量推送';
+    el.className = 'x-eagle-check';
+    el.dataset.xeagleCheckId = String(id);
+    el.textContent = '✓';
+    const paint = () => {
+      const on = selectedIds.has(String(id));
+      el.classList.toggle('x-eagle-check-on', on);
+      article.classList.toggle('x-eagle-selected', on);
+    };
+    paint();
+    el.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const key = String(id);
+      if (selectedIds.has(key)) selectedIds.delete(key);
+      else selectedIds.add(key);
+      paint();
+      updateBatchButton();
+    });
+    return el;
   };
 
   /** 时间线 article → tweet 数据：优先拦截缓存（含时间/计数/视频），没有再 DOM 兜底 */
@@ -2496,6 +2536,10 @@
         btn.classList.add('x-eagle-inline-busy');
         pushFromArticle(article, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
       });
+      // v1.2.5：批量改为「先勾选、再统一推」，不再依赖当前可见列表
+      if (config.batchPush !== false && !isStatusDetailPage()) {
+        host.appendChild(buildCheckButton(id, article));
+      }
       host.appendChild(btn);
       if (config.pushedBadge !== false && loadPushedIds().has(String(id))) btn.classList.add('x-eagle-inline-pushed');
       article.dataset[INLINE_MARK] = 'on';
@@ -2521,36 +2565,25 @@
   };
 
   let batchEl = null;
-  const collectBatchTargets = () => {
-    const out = [];
-    try {
-      // 详情页是「单条作品」的上下文，下面列的全是回复，批量推没有意义 —— 直接不给
-      if (/\/status\/\d+/.test(location.pathname)) return out;
-      document.querySelectorAll('article[data-testid="tweet"]').forEach((article) => {
-        try {
-          const { id } = readStatusLink(article);
-          if (!id) return;
-          const cached = tweetCache.get(id);
-          if (!cached || buildTasks(cached).length === 0) return;
-          out.push({ id, tweet: cached });
-        } catch (err) {
-          // 单条解析异常不影响整批
-        }
-      });
-    } catch (err) {
-      log.debug('collectBatchTargets failed', err);
-    }
-    return out;
-  };
 
   const runBatchPush = async () => {
     if (busy) return;
-    const targets = collectBatchTargets();
-    if (targets.length === 0) {
-      showToast('当前可见作品里没有可推送的图片/视频');
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) {
+      showToast('先点每条作品右侧的「✓」选中，再批量推送');
       return;
     }
-    const list = targets.slice(0, 30);
+    const list = [];
+    const missing = [];
+    ids.forEach((id) => {
+      const cached = tweetCache.get(String(id));
+      if (cached && buildTasks(cached).length > 0) list.push({ id, tweet: cached });
+      else missing.push(id);
+    });
+    if (list.length === 0) {
+      showToast(`选中的 ${ids.length} 条数据已失效，回到原页面刷新后再选`);
+      return;
+    }
     busy = true;
     let ok = 0;
     let fail = 0;
@@ -2572,7 +2605,10 @@
     }
     busy = false;
     if (batchEl) batchEl.disabled = false;
-    showToast(`批量推送完成：${ok} 条成功，${fail} 条失败`, 8000);
+    selectedIds.clear();
+    document.querySelectorAll('.x-eagle-check-on').forEach((el) => el.classList.remove('x-eagle-check-on'));
+    document.querySelectorAll('article.x-eagle-selected').forEach((el) => el.classList.remove('x-eagle-selected'));
+    showToast(`批量推送完成：${ok} 条成功，${fail} 条失败${missing.length ? `，${missing.length} 条已失效` : ''}`, 4000);
     updateBatchButton();
   };
 
@@ -2594,7 +2630,8 @@
 
   const updateBatchButton = () => {
     if (!batchEl) return;
-    const n = collectBatchTargets().length;
+    // v1.2.5：读的是勾选集合而不是当前 DOM，滚动虚拟化掉旧推文也不会让按钮消失
+    const n = selectedIds.size;
     batchEl.style.display = n > 0 ? 'inline-flex' : 'none';
     batchEl.textContent = n > 0 ? `批量推送 (${n})` : '批量推送';
   };

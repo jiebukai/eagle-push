@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.12
+// @version      1.2.13
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2325,6 +2325,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 
   let inlineObserver = null;
   let inlineScanTimer = null;
+  let inlinePollTimer = null;
 
   /** v1.2.5：勾选式批量的选中集合，纯内存、不依赖当前可见列表，所以滚动不会丢 */
   const selectedIds = new Set();
@@ -2576,6 +2577,18 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     scanInlineButtons();
     inlineObserver = new MutationObserver(scheduleInlineScan);
     inlineObserver.observe(document.body, { childList: true, subtree: true });
+    console.info('[x-eagle] MutationObserver 已挂载到 body');
+    if (!inlinePollTimer) {
+      let pollTries = 0;
+      inlinePollTimer = setInterval(() => {
+        scanInlineButtons();
+        pollTries += 1;
+        if (pollTries >= 30) {
+          clearInterval(inlinePollTimer);
+          inlinePollTimer = null;
+        }
+      }, 1000);
+    }
   };
 
   // ╔════════════════════════════════════════════════════════════╗

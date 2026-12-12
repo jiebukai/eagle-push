@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.2.9
+// @version      1.2.10
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -80,6 +80,8 @@
     imageFormat: 'orig'
   };
   const config = Object.assign({}, DEFAULT_CONFIG, GM_getValue(CONFIG_KEY, {}) || {});
+  // 1.2.7 起内联注入固定开启；清掉旧版本遗留的关开关，避免老用户被永久关闭
+  delete config.inlinePush;
   const saveConfig = () => GM_setValue(CONFIG_KEY, config);
   if (!Array.isArray(config.tags)) config.tags = [];
   if (!Array.isArray(config.filenameFields) || config.filenameFields.length === 0) {
@@ -2538,7 +2540,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const scanInlineButtons = () => {
-    if (config.inlinePush === false) return;
     let articles;
     try {
       articles = document.querySelectorAll('article[data-testid="tweet"]');
@@ -2558,7 +2559,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const setupInlineButtons = () => {
-    if (inlineObserver || config.inlinePush === false) return;
+    if (inlineObserver) return;
     scanInlineButtons();
     inlineObserver = new MutationObserver(scheduleInlineScan);
     inlineObserver.observe(document.body, { childList: true, subtree: true });

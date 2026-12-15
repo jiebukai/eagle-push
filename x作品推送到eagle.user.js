@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.1
+// @version      1.3.2
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -574,6 +574,36 @@
    * 从详情页/时间线的 article 里收图片直链与文本（视频在 DOM 里是 blob:，兜底不了）。
    * articleEl 供时间线内联按钮传入所在 article，不传则按 id 在全页定位。
    */
+  const readDisplayNameFromArticle = (article, handle) => {
+    if (!article) return '';
+    const nameBox = article.querySelector('[data-testid="User-Name"]');
+    if (nameBox) {
+      const spans = [...nameBox.querySelectorAll('span')]
+        .map((s) => String(s.textContent || '').trim())
+        .filter(Boolean);
+      let name = spans.find((t) => !t.startsWith('@') && (!handle || !t.includes('@' + handle))) || '';
+      if (!name && handle) {
+        const withHandle = spans.find((t) => t.includes('@' + handle)) || '';
+        name = withHandle.split('@' + handle)[0].replace(/[·\s]+$/, '').trim();
+      }
+      if (!name) {
+        const head = String(nameBox.innerText || '').split('\n')
+          .map((line) => line.trim()).find(Boolean) || '';
+        name = head.split('·')[0].trim();
+        if (name.startsWith('@')) name = '';
+      }
+      if (name) return name;
+    }
+    if (!handle) return '';
+    const authorLink = [...article.querySelectorAll('a[href]')].find((a) => {
+      const href = a.getAttribute('href') || '';
+      return href === `/${handle}` || href.startsWith(`/${handle}/`);
+    });
+    const text = String(authorLink?.querySelector('span')?.textContent || '').trim();
+    if (text && !text.startsWith('@') && !text.includes('@' + handle) && text !== handle) return text;
+    return '';
+  };
+
   const extractTweetFromDom = (id, articleEl) => {
     try {
       if (!id) return null;
@@ -599,8 +629,7 @@
       const handle = status.handle || (location.pathname.match(/^\/([A-Za-z0-9_]{1,20})\/status/) || [])[1] || '';
       // DOM 兜底也尽量补齐昵称 / 标签 / 互动数：新版页面多数走 RSC 载荷，
       // 但时间线点击进入等场景会退到 DOM，缺了它们文件名里的对应字段就是空的。
-      const nameBox = article.querySelector('[data-testid="User-Name"]');
-      const displayName = String(nameBox?.querySelector('span')?.textContent || '').trim();
+      const displayName = readDisplayNameFromArticle(article, handle);
       const hashtags = [...article.querySelectorAll('[data-testid="tweetText"] a[href*="/hashtag/"]')]
         .map((a) => String(a.textContent || '').replace(/^#/, '').trim())
         .filter(Boolean);

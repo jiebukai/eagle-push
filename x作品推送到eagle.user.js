@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.3
+// @version      1.4.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -151,7 +151,7 @@
 
   // 新版前端请求域从 x.com/i/api 换成 api.x.com，前缀不能写死
   const TWEET_API_PATTERN = /\/(?:i\/api\/)?graphql\/[^/]+\//;
-  const TWEET_API_OPS = /(TweetDetail|TweetResultByRestId|UserTweets|UserTweetsAndReplies|UserMedia|UserLikes|Bookmarks|HomeTimeline|HomeLatestTimeline|HomeTimelineRelease)/;
+  const TWEET_API_OPS = /(TweetDetail|TweetResultByRestId|UserTweets|UserTweetsAndReplies|UserMedia|UserPhotoTimeline|UserVideoTimeline|UserOriginals?Timeline|UserRepliesTimeline|UserRepostsTimeline|UserArticlesTweets|UserHighlightsTweets|UserLikes|Bookmarks|HomeTimeline|HomeLatestTimeline|HomeTimelineRelease)/;
 
   const isTweetApiUrl = (url) => TWEET_API_PATTERN.test(url) && TWEET_API_OPS.test(url);
 
@@ -810,7 +810,7 @@
     '收藏数量': (tweet) => String(tweet?.counts?.bookmarks ?? ''),
     '评论数量': (tweet) => String(tweet?.counts?.replies ?? ''),
     '分享数量': (tweet) => String(tweet?.counts?.retweets ?? ''),
-    '作者ID': (tweet) => String(tweet?.userId || tweet?.id || '')
+    '作者ID': (tweet) => String(tweet?.userId || '')
   };
 
   const buildBaseName = (tweet) => {
@@ -1386,6 +1386,44 @@
 .x-eagle-pick-on{background:#1d9bf0;border-color:#1d9bf0;color:#fff;}
 .x-eagle-pick-on:hover{background:#1a8cd8;border-color:#1a8cd8;color:#fff;}
 article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-radius:12px;}
+.x-eagle-card-batch{width:420px;}
+.x-eagle-tabs{display:flex;gap:8px;margin:0 0 12px;}
+.x-eagle-tab{flex:1 1 0;padding:6px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.05);color:rgba(255,255,255,0.7);font-size:12px;cursor:pointer;}
+.x-eagle-tab-on{background:rgba(29,155,240,0.2);border-color:rgba(29,155,240,0.65);color:#fff;}
+.x-eagle-tab:disabled{opacity:0.35;cursor:not-allowed;}
+.x-eagle-batch-author{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid rgba(255,255,255,0.1);border-radius:12px;background:rgba(255,255,255,0.04);margin-bottom:10px;}
+.x-eagle-batch-avatar{width:42px;height:42px;border-radius:50%;object-fit:cover;flex:0 0 auto;background:rgba(255,255,255,0.1);}
+.x-eagle-batch-author-info{min-width:0;flex:1;}
+.x-eagle-batch-author-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.x-eagle-batch-author-sub{font-size:11px;color:rgba(255,255,255,0.55);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.x-eagle-batch-controls{display:flex;flex-direction:column;gap:8px;margin-bottom:10px;}
+.x-eagle-batch-control{display:flex;align-items:center;gap:8px;font-size:12px;color:rgba(255,255,255,0.65);}
+.x-eagle-batch-select{flex:1;min-width:0;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;outline:none;}
+.x-eagle-batch-select:disabled{opacity:0.65;}
+.x-eagle-batch-filters{display:flex;flex-wrap:wrap;gap:8px 12px;margin-bottom:10px;}
+.x-eagle-batch-filter{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:rgba(255,255,255,0.78);cursor:pointer;}
+.x-eagle-batch-filter input{accent-color:#1d9bf0;}
+.x-eagle-batch-stats{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:rgba(255,255,255,0.58);margin:0 0 8px;}
+.x-eagle-batch-stats strong{color:#fff;font-weight:600;}
+.x-eagle-batch-all{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;font-size:11px;color:rgba(255,255,255,0.65);cursor:pointer;}
+.x-eagle-batch-all input{accent-color:#1d9bf0;}
+.x-eagle-batch-list{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow-y:auto;padding-right:2px;margin-bottom:10px;}
+.x-eagle-batch-item{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid rgba(255,255,255,0.08);border-radius:10px;background:rgba(255,255,255,0.035);}
+.x-eagle-batch-check{flex:0 0 auto;accent-color:#1d9bf0;cursor:pointer;}
+.x-eagle-batch-thumb-wrap{flex:0 0 auto;width:56px;height:56px;border-radius:8px;overflow:hidden;background:rgba(255,255,255,0.08);display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,0.4);font-size:10px;}
+.x-eagle-batch-thumb{width:100%;height:100%;object-fit:cover;display:block;}
+.x-eagle-batch-body{flex:1;min-width:0;}
+.x-eagle-batch-text{font-size:12px;line-height:1.4;color:rgba(255,255,255,0.9);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;}
+.x-eagle-batch-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:5px;font-size:10.5px;color:rgba(255,255,255,0.48);}
+.x-eagle-batch-badge{display:inline-flex;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,0.08);color:rgba(255,255,255,0.6);}
+.x-eagle-batch-badge-pushed{background:rgba(0,186,124,0.16);color:#58d8a6;}
+.x-eagle-batch-row-btn{flex:0 0 auto;padding:5px 8px;border-radius:14px;border:1px solid rgba(29,155,240,0.5);background:rgba(29,155,240,0.12);color:#9fd7ff;font-size:11px;cursor:pointer;white-space:nowrap;}
+.x-eagle-batch-row-btn:hover{background:rgba(29,155,240,0.24);color:#fff;}
+.x-eagle-batch-row-btn:disabled{opacity:0.45;cursor:not-allowed;}
+.x-eagle-batch-footer{display:flex;gap:8px;align-items:center;margin-top:4px;}
+.x-eagle-batch-footer .x-eagle-primary{flex:1 1 auto;}
+.x-eagle-batch-stop{flex:0 0 auto;min-width:auto;}
+.x-eagle-batch-progress{min-height:16px;margin-top:7px;font-size:10.5px;line-height:1.5;color:rgba(255,255,255,0.55);white-space:pre-wrap;}
 `;
     document.head.appendChild(style);
   };
@@ -2140,24 +2178,28 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   /** 单条推送到 Eagle：构建任务→逐条提交→统一确认入库。悬浮卡/快捷键/时间线内联按钮共用 */
-  const pushTweet = async (tweet) => {
+  const pushTweet = async (tweet, options) => {
+    const opts = options || {};
+    const silent = opts.silent === true;
     if (!tweet) {
-      showToast('❌ 没读到作品数据，请刷新页面后重试（或先打开该作品的详情页）');
-      return { ok: false };
+      if (!silent) showToast('❌ 没读到作品数据，请刷新页面后重试（或先打开该作品的详情页）');
+      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], stopped: false, processed: 0, total: 0 };
     }
     const tasks = buildTasks(tweet);
     if (tasks.length === 0) {
-      showToast(tweet.domOnly
-        ? '❌ 只拿到图片之外的占位：视频直链需等页面数据（刷新或滚动一次再试）'
-        : '❌ 没有解析到可推送的图片/视频直链');
-      return { ok: false };
+      if (!silent) {
+        showToast(tweet.domOnly
+          ? '❌ 只拿到图片之外的占位：视频直链需等页面数据（刷新或滚动一次再试）'
+          : '❌ 没有解析到可推送的图片/视频直链');
+      }
+      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], stopped: false, processed: 0, total: 0 };
     }
     const tags = Array.isArray(config.tags) ? config.tags.filter(Boolean) : [];
     if (config.authorAsTag) {
       const author = tweetAuthor(tweet);
       if (author && !tags.includes(author)) tags.push(author);
     }
-    const batchId = `x:${getTweetId(tweet)}:${Date.now()}`;
+    const batchId = opts.batchKey || `x:${getTweetId(tweet)}:${Date.now()}`;
     // 「目录」选什么就推到什么：不勾作者夹时直接进 A，勾了则在 A 下找/建作者夹
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
@@ -2177,12 +2219,18 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     let failed = 0;
     let unconfirmed = 0;
     let firstError = '';
-    showToast(`正在推送到 Eagle（0/${tasks.length}）...`, 60000);
+    let processed = 0;
+    let stopped = false;
+    if (!silent) showToast(`正在推送到 Eagle（0/${tasks.length}）...`, 60000);
     // 两段式（与小红书 1.4.0 相同）：先把所有文件「提交」给 Eagle（只是入 Eagle 自己的
     // 下载队列，与 X 页面无关），下载由 Eagle 本地并发完成；全部提交后再统一确认入库。
     const committed = [];
     let done = 0;
     for (const task of tasks) {
+      if (opts.shouldStop && opts.shouldStop()) {
+        stopped = true;
+        break;
+      }
       try {
         if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
           skipped += 1;
@@ -2216,36 +2264,51 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         log.error('push failed', task, err);
       }
       done += 1;
+      processed = done;
+      if (typeof opts.onProgress === 'function') {
+        try {
+          opts.onProgress({ done, total: tasks.length, saved, skipped, failed, stopped: false });
+        } catch (err) {
+          log.debug('push progress failed', err);
+        }
+      }
       // 每条完成都刷新进度：Eagle 侧慢/超时时用户能看到在动，而不是像「卡死」
-      showToast(`正在推送到 Eagle（${done}/${tasks.length}）...`, 60000);
+      if (!silent) showToast(`正在推送到 Eagle（${done}/${tasks.length}）...`, 60000);
     }
-    const parts = [];
-    if (saved > 0) parts.push(`${saved} 成功`);
-    if (skipped > 0) parts.push(`${skipped} 跳过`);
-    if (failed > 0) parts.push(`${failed} 失败`);
-    if (failed > 0 && saved === 0) {
-      showToast(`❌ 推送失败：${firstError || '未知原因'}`, 10000);
-    } else if (failed > 0) {
-      showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
-    } else {
-      showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 2500);
+    if (!silent) {
+      const parts = [];
+      if (saved > 0) parts.push(`${saved} 成功`);
+      if (skipped > 0) parts.push(`${skipped} 跳过`);
+      if (failed > 0) parts.push(`${failed} 失败`);
+      if (failed > 0 && saved === 0) {
+        showToast(`❌ 推送失败：${firstError || '未知原因'}`, 10000);
+      } else if (failed > 0) {
+        showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
+      } else {
+        showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 2500);
+      }
     }
     // 入库确认改到后台：Eagle 的下载与入库在它自己进程里排队，提交完就已经算交付，
     // 再同步干等只会让界面卡住几十秒。确认结果以 toast 补发，不影响已提交的文件。
-    if (committed.length > 0) {
+    if (committed.length > 0 && opts.confirm !== false) {
       const pending = committed.slice();
       const pendingCount = pending.length;
       eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
         .then((ok) => {
+          if (silent) return;
           if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 2500);
           else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 3000);
         })
         .catch(() => {});
     }
-    return { ok: failed === 0, saved, skipped, failed, unconfirmed: 0 };
+    return { ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, stopped, processed, total: tasks.length };
   };
 
   const pushCurrentToEagle = async () => {
+    if (batchBusy) {
+      showToast('正在批量推送，请稍候', 2000);
+      return;
+    }
     const resolved = await resolveTweet(2000);
     return pushTweet(resolved.tweet);
   };
@@ -2264,6 +2327,24 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   let busy = false;
   let tweetCacheForPanel = null;
   let tweetCacheAt = 0;
+  let panelTab = 'single';
+  let batchBusy = false;
+  let batchStopRequested = false;
+  let batchItems = [];
+  let batchSelected = new Set();
+  let batchKnownIds = new Set();
+  let batchListKey = '';
+  let batchProgress = null;
+  let batchPushBtnEl = null;
+  let batchMasterEl = null;
+  let batchProgressEl = null;
+  let batchStopBtnEl = null;
+  let batchRefreshBtnEl = null;
+  const batchFilter = {
+    ignorePushed: true,
+    ignoreRetweets: false,
+    mediaOnly: 'all'
+  };
 
   const clampPos = (pos) => ({
     x: Math.min(Math.max(pos.x, 8), Math.max(8, window.innerWidth - FAB_SIZE - 8)),
@@ -2303,7 +2384,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   const applyCardPosition = () => {
     if (!cardEl) return;
     const pos = currentFabPos();
-    const left = Math.min(Math.max(pos.x + FAB_SIZE - CARD_W, 8), Math.max(8, window.innerWidth - CARD_W - 8));
+    const cardW = panelTab === 'batch' ? 420 : CARD_W;
+    const left = Math.min(Math.max(pos.x + FAB_SIZE - cardW, 8), Math.max(8, window.innerWidth - cardW - 8));
     const spaceBelow = window.innerHeight - (pos.y + FAB_SIZE + FAB_GAP + 8);
     cardEl.style.left = left + 'px';
     if (spaceBelow >= 300) {
@@ -2326,10 +2408,554 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     return btn;
   };
 
+  const mediaIsVideo = (item) => ['video', 'animated_gif'].includes(String(item?.type || ''));
+
+  const findAuthorAvatar = (article, handle) => {
+    if (!article) return '';
+    const imgs = [...article.querySelectorAll('img[src*="profile_images"]')];
+    for (const img of imgs) {
+      const link = img.closest('a[href]');
+      const href = link ? String(link.getAttribute('href') || '') : '';
+      if (handle && (href === `/${handle}` || href.startsWith(`/${handle}?`) || href.startsWith(`/${handle}/`))) {
+        return String(img.getAttribute('src') || '');
+      }
+    }
+    return imgs.length ? String(imgs[0].getAttribute('src') || '') : '';
+  };
+
+  const batchThumbUrl = (tweet) => {
+    const media = Array.isArray(tweet?.media) ? tweet.media : [];
+    const item = media.find((m) => m && (m.media_url_https || m.media_url || m.preview_image_url));
+    if (!item) return '';
+    if (mediaIsVideo(item)) return String(item.media_url_https || item.preview_image_url || '');
+    const parsed = parsePhotoUrl(String(item.media_url_https || item.media_url || ''));
+    if (!parsed) return '';
+    const ext = parsed.ext || ((parsed.query.match(/format=([a-z0-9]{2,5})/i) || [])[1] || 'jpg');
+    return `${parsed.base}?format=${ext}&name=small`;
+  };
+
+  const collectBatchItems = () => {
+    const articles = collectTweetArticles();
+    const seen = new Set();
+    const items = [];
+    articles.forEach((article) => {
+      const link = readStatusLink(article);
+      const id = String(link.id || '');
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const cached = tweetCache.get(id);
+      const dom = extractTweetFromDom(id, article);
+      const cachedTasks = cached ? buildTasks(cached) : [];
+      const domTasks = dom ? buildTasks(dom) : [];
+      let tweet = cached;
+      let tasks = cachedTasks;
+      if (tasks.length === 0 && dom && domTasks.length > 0) {
+        tweet = dom;
+        tasks = domTasks;
+      }
+      if (!tweet || tasks.length === 0) return;
+      const media = Array.isArray(tweet.media) ? tweet.media : [];
+      const images = media.filter((m) => !mediaIsVideo(m)).length;
+      const videos = media.filter((m) => mediaIsVideo(m)).length;
+      const handle = tweetAuthor(tweet) || link.handle || '';
+      const isRetweet = Boolean(tweet.isRetweet) || Boolean(article.querySelector('[data-testid="socialContext"]'));
+      items.push({
+        id,
+        tweet,
+        article,
+        handle,
+        isRetweet,
+        images,
+        videos,
+        mediaCount: tasks.length,
+        pushed: loadPushedIds().has(id),
+        avatar: findAuthorAvatar(article, handle)
+      });
+    });
+    return items;
+  };
+
+  const applyBatchFilters = (items) => items.filter((item) => {
+    if (batchFilter.ignorePushed && item.pushed) return false;
+    if (batchFilter.ignoreRetweets && item.isRetweet) return false;
+    if (batchFilter.mediaOnly === 'image' && !(item.images > 0 && item.videos === 0)) return false;
+    if (batchFilter.mediaOnly === 'video' && item.videos === 0) return false;
+    return true;
+  });
+
+  const refreshBatchItems = () => {
+    const all = collectBatchItems();
+    const filtered = applyBatchFilters(all);
+    const key = [location.href, batchFilter.ignorePushed, batchFilter.ignoreRetweets, batchFilter.mediaOnly].join('|');
+    if (key !== batchListKey) {
+      batchListKey = key;
+      batchKnownIds = new Set(filtered.map((item) => item.id));
+      batchSelected = new Set(filtered.map((item) => item.id));
+    } else {
+      const visible = new Set(filtered.map((item) => item.id));
+      for (const id of Array.from(batchSelected)) if (!visible.has(id)) batchSelected.delete(id);
+      for (const id of visible) {
+        if (!batchKnownIds.has(id)) {
+          batchKnownIds.add(id);
+          batchSelected.add(id);
+        }
+      }
+      for (const id of Array.from(batchKnownIds)) if (!visible.has(id)) batchKnownIds.delete(id);
+    }
+    batchItems = filtered;
+    return filtered;
+  };
+
+  const updateBatchFooter = () => {
+    if (!batchPushBtnEl) return;
+    const chosen = batchItems.filter((item) => batchSelected.has(item.id));
+    const count = chosen.reduce((sum, item) => sum + item.mediaCount, 0);
+    batchPushBtnEl.textContent = batchBusy ? '推送中...' : `推送到 Eagle（${count} 个媒体文件）`;
+    batchPushBtnEl.disabled = batchBusy || count === 0;
+    if (batchMasterEl) {
+      const total = batchItems.length;
+      const selectedCount = chosen.length;
+      batchMasterEl.disabled = batchBusy || total === 0;
+      batchMasterEl.checked = total > 0 && selectedCount === total;
+      batchMasterEl.indeterminate = selectedCount > 0 && selectedCount < total;
+    }
+    if (batchStopBtnEl) {
+      batchStopBtnEl.style.display = batchBusy ? '' : 'none';
+      batchStopBtnEl.disabled = batchBusy && batchStopRequested;
+    }
+    if (batchRefreshBtnEl) batchRefreshBtnEl.disabled = batchBusy;
+    if (cardEl) {
+      cardEl.querySelectorAll('.x-eagle-batch-row-btn').forEach((btn) => { btn.disabled = batchBusy; });
+      cardEl.querySelectorAll('.x-eagle-batch-check').forEach((el) => { el.disabled = batchBusy; });
+    }
+  };
+
+  const updateBatchProgressUi = () => {
+    if (batchProgressEl) batchProgressEl.textContent = batchProgress ? String(batchProgress.message || '') : '';
+  };
+
+  const updateBatchRowStatus = (id) => {
+    if (!cardEl) return;
+    const row = [...cardEl.querySelectorAll('.x-eagle-batch-item')]
+      .find((el) => el.dataset.batchId === String(id));
+    if (!row) return;
+    const item = batchItems.find((it) => it.id === String(id));
+    const badge = row.querySelector('.x-eagle-batch-badge');
+    if (!badge || !item) return;
+    badge.textContent = item.pushed ? '已推送' : '未推送';
+    badge.classList.toggle('x-eagle-batch-badge-pushed', Boolean(item.pushed));
+  };
+
+  const pushSingleBatchItem = async (id) => {
+    if (batchBusy) {
+      showToast('正在批量推送，请稍候', 2000);
+      return;
+    }
+    const item = batchItems.find((it) => it.id === String(id));
+    if (!item) return;
+    batchBusy = true;
+    batchStopRequested = false;
+    batchProgress = {
+      running: true,
+      stopped: false,
+      totalTweets: 1,
+      doneTweets: 0,
+      totalMedia: item.mediaCount,
+      doneMedia: 0,
+      saved: 0,
+      skipped: 0,
+      failed: 0,
+      message: `推送中：${item.id}...`
+    };
+    updateBatchFooter();
+    updateBatchProgressUi();
+    try {
+      const result = await pushTweet(item.tweet, { silent: false });
+      if (result && !result.stopped && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
+        item.pushed = true;
+        markPushed(item.id);
+        updateBatchRowStatus(item.id);
+        batchProgress.message = `已完成：成功 ${result.saved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}`;
+      } else {
+        batchProgress.message = `未完成：成功 ${result?.saved || 0}，跳过 ${result?.skipped || 0}，失败 ${result?.failed || 0}`;
+      }
+    } catch (err) {
+      batchProgress.message = `推送失败：${String((err && err.message) || err)}`;
+      log.warn('batch single push failed', err);
+    } finally {
+      batchBusy = false;
+      batchStopRequested = false;
+      updateBatchFooter();
+      updateBatchProgressUi();
+      if (panelOpen) renderPanel();
+    }
+  };
+
+  const runBatchPanelPush = async () => {
+    if (batchBusy) return;
+    const items = batchItems.filter((item) => batchSelected.has(item.id));
+    if (items.length === 0) {
+      showToast('没有选中任何推文', 2500);
+      return;
+    }
+    const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
+    batchBusy = true;
+    batchStopRequested = false;
+    batchProgress = {
+      running: true,
+      stopped: false,
+      totalTweets: items.length,
+      doneTweets: 0,
+      totalMedia,
+      doneMedia: 0,
+      saved: 0,
+      skipped: 0,
+      failed: 0,
+      message: `准备推送 ${items.length} 条推文（${totalMedia} 个媒体文件）...`
+    };
+    updateBatchFooter();
+    updateBatchProgressUi();
+    const batchKey = `batch:${Date.now()}`;
+    const committed = [];
+    let stopped = false;
+    let okTweets = 0;
+    let failTweets = 0;
+    try {
+      for (let i = 0; i < items.length; i += 1) {
+        if (batchStopRequested) {
+          stopped = true;
+          break;
+        }
+        const item = items[i];
+        const mediaBase = batchProgress.doneMedia;
+        batchProgress.message = `推送中 ${i + 1}/${items.length} 条（媒体 ${mediaBase}/${totalMedia}）...`;
+        updateBatchProgressUi();
+        try {
+          const result = await pushTweet(item.tweet, {
+            silent: true,
+            confirm: false,
+            batchKey,
+            shouldStop: () => batchStopRequested,
+            onProgress: (p) => {
+              batchProgress.doneMedia = mediaBase + (p.done || 0);
+              batchProgress.message = `推送中 ${i + 1}/${items.length} 条（媒体 ${batchProgress.doneMedia}/${totalMedia}）...`;
+              updateBatchProgressUi();
+            }
+          });
+          batchProgress.doneMedia = mediaBase + (result.processed || 0);
+          batchProgress.saved += result.saved || 0;
+          batchProgress.skipped += result.skipped || 0;
+          batchProgress.failed += result.failed || 0;
+          if (Array.isArray(result.committed) && result.committed.length > 0) committed.push(...result.committed);
+          if (!result.stopped && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
+            okTweets += 1;
+            item.pushed = true;
+            markPushed(item.id);
+            updateBatchRowStatus(item.id);
+            batchProgress.doneTweets = i + 1;
+          } else if (!result.stopped) {
+            failTweets += 1;
+            batchProgress.doneTweets = i + 1;
+          }
+          if (result.stopped) {
+            stopped = true;
+            batchStopRequested = true;
+            break;
+          }
+        } catch (err) {
+          failTweets += 1;
+          batchProgress.failed += 1;
+          batchProgress.doneTweets = i + 1;
+          log.warn('batch panel push failed', err);
+        }
+        updateBatchProgressUi();
+      }
+    } finally {
+      batchBusy = false;
+      batchStopRequested = false;
+    }
+    batchProgress.running = false;
+    batchProgress.stopped = stopped;
+    const parts = [`成功 ${okTweets} 条`];
+    if (failTweets > 0) parts.push(`失败 ${failTweets} 条`);
+    if (stopped) parts.push('已停止');
+    batchProgress.message = `批量结束：${parts.join('，')}；媒体成功 ${batchProgress.saved}，跳过 ${batchProgress.skipped}，失败 ${batchProgress.failed}`;
+    showToast(batchProgress.message, 5000);
+    if (committed.length > 0) {
+      const pending = committed.slice();
+      const pendingCount = pending.length;
+      eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
+        .then((ok) => {
+          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 2500);
+          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 3000);
+        })
+        .catch(() => {});
+    }
+    if (panelOpen) {
+      renderPanel();
+      applyCardPosition();
+    }
+  };
+
+  const renderBatchPanel = () => {
+    batchPushBtnEl = null;
+    batchMasterEl = null;
+    batchProgressEl = null;
+    batchStopBtnEl = null;
+    batchRefreshBtnEl = null;
+    const items = refreshBatchItems();
+    const totalImages = items.reduce((sum, item) => sum + item.images, 0);
+    const totalVideos = items.reduce((sum, item) => sum + item.videos, 0);
+    const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
+    const first = items[0] || null;
+    const authors = new Set(items.map((item) => String(item.handle || '').toLowerCase()).filter(Boolean));
+
+    const authorBox = document.createElement('div');
+    authorBox.className = 'x-eagle-batch-author';
+    const avatar = document.createElement('img');
+    avatar.className = 'x-eagle-batch-avatar';
+    avatar.alt = '';
+    if (first && first.avatar) avatar.src = first.avatar;
+    else avatar.style.display = 'none';
+    authorBox.appendChild(avatar);
+    const authorInfo = document.createElement('div');
+    authorInfo.className = 'x-eagle-batch-author-info';
+    const authorName = document.createElement('div');
+    authorName.className = 'x-eagle-batch-author-name';
+    authorName.textContent = first
+      ? (tweetDisplayName(first.tweet) || first.handle || '未知作者')
+      : '当前列表';
+    const authorSub = document.createElement('div');
+    authorSub.className = 'x-eagle-batch-author-sub';
+    if (authors.size > 1) authorSub.textContent = `${authors.size} 位作者 · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
+    else if (first) authorSub.textContent = `@${first.handle || '未知账号'} · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
+    else authorSub.textContent = '当前页没有读到含图片/视频的推文';
+    authorInfo.appendChild(authorName);
+    authorInfo.appendChild(authorSub);
+    authorBox.appendChild(authorInfo);
+    cardEl.appendChild(authorBox);
+
+    const controls = document.createElement('div');
+    controls.className = 'x-eagle-batch-controls';
+    const addSelectField = (labelText, optionText, disabled) => {
+      const row = document.createElement('label');
+      row.className = 'x-eagle-batch-control';
+      const label = document.createElement('span');
+      label.textContent = labelText;
+      const select = document.createElement('select');
+      select.className = 'x-eagle-batch-select';
+      select.disabled = Boolean(disabled);
+      const option = document.createElement('option');
+      option.value = 'current';
+      option.textContent = optionText;
+      select.appendChild(option);
+      row.appendChild(label);
+      row.appendChild(select);
+      controls.appendChild(row);
+    };
+    addSelectField('下载范围：', '当前推文列表', false);
+    addSelectField('获取方式：', '当前已加载数据（v1）', true);
+    cardEl.appendChild(controls);
+
+    const filters = document.createElement('div');
+    filters.className = 'x-eagle-batch-filters';
+    const addFilter = (labelText, checked, onChange) => {
+      const label = document.createElement('label');
+      label.className = 'x-eagle-batch-filter';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = checked;
+      input.disabled = batchBusy;
+      input.addEventListener('change', () => {
+        if (batchBusy) {
+          input.checked = !input.checked;
+          return;
+        }
+        onChange(input.checked);
+        batchListKey = '';
+        batchKnownIds.clear();
+        batchSelected.clear();
+        renderPanel();
+      });
+      const text = document.createElement('span');
+      text.textContent = labelText;
+      label.appendChild(input);
+      label.appendChild(text);
+      filters.appendChild(label);
+    };
+    addFilter('忽略已推送', batchFilter.ignorePushed, (checked) => { batchFilter.ignorePushed = checked; });
+    addFilter('忽略转推', batchFilter.ignoreRetweets, (checked) => { batchFilter.ignoreRetweets = checked; });
+    addFilter('仅图片', batchFilter.mediaOnly === 'image', (checked) => { batchFilter.mediaOnly = checked ? 'image' : 'all'; });
+    addFilter('仅视频', batchFilter.mediaOnly === 'video', (checked) => { batchFilter.mediaOnly = checked ? 'video' : 'all'; });
+    cardEl.appendChild(filters);
+
+    const stats = document.createElement('div');
+    stats.className = 'x-eagle-batch-stats';
+    const statsText = document.createElement('span');
+    statsText.textContent = `找到 ${items.length} 条含图片/视频的推文`;
+    const statsCounts = document.createElement('strong');
+    statsCounts.textContent = `图片 ${totalImages} · 视频 ${totalVideos}`;
+    statsText.appendChild(document.createTextNode(' '));
+    statsText.appendChild(statsCounts);
+    stats.appendChild(statsText);
+    const allLabel = document.createElement('label');
+    allLabel.className = 'x-eagle-batch-all';
+    const master = document.createElement('input');
+    master.type = 'checkbox';
+    master.disabled = batchBusy || items.length === 0;
+    master.addEventListener('change', () => {
+      if (master.checked) items.forEach((item) => batchSelected.add(item.id));
+      else items.forEach((item) => batchSelected.delete(item.id));
+      if (cardEl) cardEl.querySelectorAll('.x-eagle-batch-check').forEach((el) => { el.checked = master.checked; });
+      updateBatchFooter();
+    });
+    batchMasterEl = master;
+    allLabel.appendChild(master);
+    const allText = document.createElement('span');
+    allText.textContent = '全选';
+    allLabel.appendChild(allText);
+    stats.appendChild(allLabel);
+    const refreshBtn = makeButton('刷新列表', 'x-eagle-batch-row-btn', () => {
+      if (batchBusy) return;
+      batchListKey = '';
+      batchKnownIds.clear();
+      batchSelected.clear();
+      renderPanel();
+    });
+    batchRefreshBtnEl = refreshBtn;
+    stats.appendChild(refreshBtn);
+    cardEl.appendChild(stats);
+
+    const list = document.createElement('div');
+    list.className = 'x-eagle-batch-list';
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'x-eagle-state-msg';
+      empty.textContent = '当前列表没有符合条件的推文。先滚动 X 页面加载更多，再点「刷新列表」；也可以取消勾选筛选条件。';
+      list.appendChild(empty);
+    }
+    items.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'x-eagle-batch-item';
+      row.dataset.batchId = item.id;
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.className = 'x-eagle-batch-check';
+      check.checked = batchSelected.has(item.id);
+      check.disabled = batchBusy;
+      check.addEventListener('change', () => {
+        if (check.checked) batchSelected.add(item.id);
+        else batchSelected.delete(item.id);
+        updateBatchFooter();
+      });
+      row.appendChild(check);
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'x-eagle-batch-thumb-wrap';
+      const thumb = batchThumbUrl(item.tweet);
+      if (thumb) {
+        const img = document.createElement('img');
+        img.className = 'x-eagle-batch-thumb';
+        img.src = thumb;
+        img.alt = '';
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        thumbWrap.appendChild(img);
+      } else {
+        thumbWrap.textContent = item.videos > 0 ? '视频' : '图片';
+      }
+      row.appendChild(thumbWrap);
+      const body = document.createElement('div');
+      body.className = 'x-eagle-batch-body';
+      const text = document.createElement('div');
+      text.className = 'x-eagle-batch-text';
+      text.textContent = tweetDesc(item.tweet) || tweetTitle(item.tweet) || '（无文本）';
+      const meta = document.createElement('div');
+      meta.className = 'x-eagle-batch-meta';
+      const date = formatTime(item.tweet.createdAt);
+      if (date) meta.appendChild(document.createTextNode(date));
+      if (item.images > 0) meta.appendChild(document.createTextNode(`图 ${item.images}`));
+      if (item.videos > 0) meta.appendChild(document.createTextNode(`视频 ${item.videos}`));
+      if (item.isRetweet) meta.appendChild(document.createTextNode('转推'));
+      const badge = document.createElement('span');
+      badge.className = 'x-eagle-batch-badge' + (item.pushed ? ' x-eagle-batch-badge-pushed' : '');
+      badge.textContent = item.pushed ? '已推送' : '未推送';
+      meta.appendChild(badge);
+      body.appendChild(text);
+      body.appendChild(meta);
+      row.appendChild(body);
+      const rowBtn = makeButton('推送', 'x-eagle-batch-row-btn', () => {
+        if (batchBusy) return;
+        pushSingleBatchItem(item.id).then();
+      });
+      rowBtn.disabled = batchBusy;
+      row.appendChild(rowBtn);
+      list.appendChild(row);
+    });
+    cardEl.appendChild(list);
+
+    const footer = document.createElement('div');
+    footer.className = 'x-eagle-batch-footer';
+    const pushBtn = makeButton('推送到 Eagle', 'x-eagle-primary', () => { runBatchPanelPush().then(); });
+    batchPushBtnEl = pushBtn;
+    footer.appendChild(pushBtn);
+    const stopBtn = makeButton('停止', 'x-eagle-mini x-eagle-batch-stop', () => {
+      if (!batchBusy) return;
+      batchStopRequested = true;
+      if (batchProgress) batchProgress.message = '正在停止（当前请求完成后停止）...';
+      updateBatchProgressUi();
+      batchStopBtnEl.disabled = true;
+    });
+    stopBtn.style.display = batchBusy ? '' : 'none';
+    batchStopBtnEl = stopBtn;
+    footer.appendChild(stopBtn);
+    cardEl.appendChild(footer);
+    const progress = document.createElement('div');
+    progress.className = 'x-eagle-batch-progress';
+    batchProgressEl = progress;
+    cardEl.appendChild(progress);
+    updateBatchFooter();
+    updateBatchProgressUi();
+  };
+
+  const buildPanelTabs = () => {
+    const tabs = document.createElement('div');
+    tabs.className = 'x-eagle-tabs';
+    [['single', '当前作品'], ['batch', '批量推送']].forEach(([tab, label]) => {
+      const btn = makeButton(label, 'x-eagle-tab' + (panelTab === tab ? ' x-eagle-tab-on' : ''), () => {
+        if (tab === 'batch' && isStatusDetailPage()) {
+          showToast('详情页只支持单条推送', 2000);
+          return;
+        }
+        if (panelTab === tab) return;
+        panelTab = tab;
+        if (tab === 'batch') {
+          batchListKey = '';
+          batchKnownIds.clear();
+          batchSelected.clear();
+        }
+        renderPanel();
+        applyCardPosition();
+      });
+      if (tab === 'batch' && isStatusDetailPage()) {
+        btn.disabled = true;
+        btn.title = '详情页只支持单条推送';
+      }
+      tabs.appendChild(btn);
+    });
+    return tabs;
+  };
+
   const renderPanel = () => {
     if (!cardEl) return;
-    const tweet = getCurrentTweet(false);
+    cardEl.classList.toggle('x-eagle-card-batch', panelTab === 'batch');
     cardEl.innerHTML = '';
+    cardEl.appendChild(buildPanelTabs());
+    if (panelTab === 'batch') {
+      renderBatchPanel();
+      return;
+    }
+    const tweet = getCurrentTweet(false);
+    const anyBusy = busy || batchBusy;
 
     const title = document.createElement('h4');
     title.className = 'x-eagle-title';
@@ -2415,8 +3041,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     // 第三行：存当前作品到 Eagle / 批量推送（勾选的作品）
     const rowAction = document.createElement('div');
     rowAction.className = 'x-eagle-row';
-    const pushBtn = makeButton(busy ? '推送中...' : '存当前作品到 Eagle', 'x-eagle-primary', async () => {
-      if (busy) return;
+    const pushBtn = makeButton(anyBusy ? '处理中...' : '存当前作品到 Eagle', 'x-eagle-primary', async () => {
+      if (busy || batchBusy) return;
       busy = true;
       try {
         renderPanel();
@@ -2428,7 +3054,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         renderPanel();
       }
     });
-    pushBtn.disabled = busy;
+    pushBtn.disabled = anyBusy;
     rowAction.appendChild(pushBtn);
     const batchCount = selectedIds.size;
     const batchBtn = makeButton(batchCount ? `批量推送 (${batchCount})` : '批量推送', 'x-eagle-mini', async () => {
@@ -2436,7 +3062,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         showToast('先勾选作品：每条作品操作栏最左侧的圆点', 4000);
         return;
       }
-      if (busy) {
+      if (busy || batchBusy) {
         showToast('正在处理中，请稍候', 2000);
         return;
       }
@@ -2452,7 +3078,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       }
     });
     batchBtn.classList.add('x-eagle-batch-inline');
-    batchBtn.disabled = busy;
+    batchBtn.disabled = anyBusy;
     if (config.batchPush === false) batchBtn.style.display = 'none';
     rowAction.appendChild(batchBtn);
     eagleBox.appendChild(rowAction);
@@ -2486,6 +3112,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (!fabEl) return;
     fabEl.textContent = open ? '✕' : '插件';
     if (open) {
+      if (panelTab === 'batch' && isStatusDetailPage()) panelTab = 'single';
       if (!cardEl) {
         cardEl = document.createElement('div');
         cardEl.className = 'x-eagle-card';
@@ -2496,6 +3123,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     } else if (cardEl) {
       cardEl.remove();
       cardEl = null;
+      batchPushBtnEl = null;
+      batchMasterEl = null;
+      batchProgressEl = null;
+      batchStopBtnEl = null;
+      batchRefreshBtnEl = null;
     }
   };
 
@@ -2743,6 +3375,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const pushFromArticle = async (article, id) => {
+    if (batchBusy) {
+      showToast('正在批量推送，请稍候', 2000);
+      return;
+    }
     try {
       const resolved = await collectTweetFromArticle(article, id);
       if (!resolved.tweet) {
@@ -2760,6 +3396,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   };
 
   const runBatchPush = async () => {
+    if (batchBusy) {
+      showToast('正在批量推送，请稍候', 2000);
+      return;
+    }
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
       showToast('先点每条作品操作栏最左侧的「✓」选中，再批量推送');
@@ -3003,7 +3643,17 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       if (location.href === lastHref) return;
       lastHref = location.href;
       tweetCacheForPanel = null;
-      if (panelOpen) renderPanel();
+      if (panelTab === 'batch' && isStatusDetailPage()) panelTab = 'single';
+      batchListKey = '';
+      batchKnownIds.clear();
+      if (!batchBusy) {
+        batchSelected.clear();
+        batchItems = [];
+      }
+      if (panelOpen) {
+        renderPanel();
+        applyCardPosition();
+      }
     };
     for (const method of ['pushState', 'replaceState']) {
       const original = history[method];

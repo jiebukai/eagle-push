@@ -1,7 +1,7 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.4.0
+// @version      1.4.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2570,7 +2570,16 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     updateBatchFooter();
     updateBatchProgressUi();
     try {
-      const result = await pushTweet(item.tweet, { silent: false });
+      const result = await pushTweet(item.tweet, {
+        silent: false,
+        onProgress: (p) => {
+          batchProgress.doneMedia = p.done || 0;
+          batchProgress.message = `推送中：${p.done || 0}/${item.mediaCount} 个媒体...`;
+          updateBatchProgressUi();
+        }
+      });
+      batchProgress.doneMedia = result?.processed || item.mediaCount;
+      batchProgress.doneTweets = 1;
       if (result && !result.stopped && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
         item.pushed = true;
         markPushed(item.id);
@@ -2585,6 +2594,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     } finally {
       batchBusy = false;
       batchStopRequested = false;
+      batchProgress.running = false;
       updateBatchFooter();
       updateBatchProgressUi();
       if (panelOpen) renderPanel();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.3.2
+// @version      1.3.3
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
 // @author       jiebukai
 // @match        https://x.com/*
@@ -576,31 +576,61 @@
    */
   const readDisplayNameFromArticle = (article, handle) => {
     if (!article) return '';
-    const nameBox = article.querySelector('[data-testid="User-Name"]');
+    const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    const looksLikeHandle = (t) => {
+      if (!t) return true;
+      if (t.startsWith('@')) return true;
+      if (handle && (t === handle || t === `@${handle}`)) return true;
+      return false;
+    };
+    const nameFromText = (raw) => {
+      const t = clean(raw);
+      if (!t) return '';
+      if (handle && t.includes(`@${handle}`)) {
+        const pre = clean(t.split(`@${handle}`)[0]);
+        return pre && !looksLikeHandle(pre) ? pre : '';
+      }
+      return looksLikeHandle(t) ? '' : t;
+    };
+    const nameBox = article.querySelector('[data-testid="User-Name"], [data-testid="UserName"]');
     if (nameBox) {
       const spans = [...nameBox.querySelectorAll('span')]
-        .map((s) => String(s.textContent || '').trim())
+        .map((s) => clean(s.textContent))
         .filter(Boolean);
-      let name = spans.find((t) => !t.startsWith('@') && (!handle || !t.includes('@' + handle))) || '';
+      let name = '';
+      for (const t of spans) {
+        name = nameFromText(t);
+        if (name) break;
+      }
+      // 新版页面可能没有昵称 span（或第一个 span 就是 @账号），改从作者链接的整段文字取
       if (!name && handle) {
-        const withHandle = spans.find((t) => t.includes('@' + handle)) || '';
-        name = withHandle.split('@' + handle)[0].replace(/[·\s]+$/, '').trim();
+        const anchors = [...nameBox.querySelectorAll('a[href]')];
+        for (const a of anchors) {
+          const href = a.getAttribute('href') || '';
+          if (href !== `/${handle}` && !href.startsWith(`/${handle}?`)) continue;
+          name = nameFromText(a.textContent);
+          if (name) break;
+        }
       }
       if (!name) {
-        const head = String(nameBox.innerText || '').split('\n')
-          .map((line) => line.trim()).find(Boolean) || '';
-        name = head.split('·')[0].trim();
-        if (name.startsWith('@')) name = '';
+        const lines = String(nameBox.innerText || '').split('\n').map(clean).filter(Boolean);
+        for (const line of lines) {
+          name = nameFromText(line.split('·')[0]);
+          if (name) break;
+        }
       }
       if (name) return name;
     }
     if (!handle) return '';
-    const authorLink = [...article.querySelectorAll('a[href]')].find((a) => {
+    const authorLinks = [...article.querySelectorAll('a[href]')].filter((a) => {
       const href = a.getAttribute('href') || '';
-      return href === `/${handle}` || href.startsWith(`/${handle}/`);
+      if (/\/status\//.test(href)) return false;
+      return href === `/${handle}` || href.startsWith(`/${handle}?`) || href.startsWith(`/${handle}/`);
     });
-    const text = String(authorLink?.querySelector('span')?.textContent || '').trim();
-    if (text && !text.startsWith('@') && !text.includes('@' + handle) && text !== handle) return text;
+    for (const a of authorLinks) {
+      const name = nameFromText(a.textContent);
+      if (name) return name;
+    }
     return '';
   };
 
@@ -2132,7 +2162,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     let targetFolderId = config.folderId || '';
     if (config.authorAsFolder) {
       try {
-        const authorFolderId = await eagle.resolveAuthorFolder(authorFolderLabel(tweet), batchId);
+        const folderLabel = authorFolderLabel(tweet);
+        console.info(`[x-eagle] 作者名文件夹：昵称="${tweetDisplayName(tweet)}" 账号="${tweetAuthor(tweet)}" 模式=${config.authorFolderName} 文件夹="${folderLabel}"`);
+        const authorFolderId = await eagle.resolveAuthorFolder(folderLabel, batchId);
         if (authorFolderId) targetFolderId = authorFolderId;
       } catch (err) {
         // 定位异常不能把整批推送打断：退回目录所选的文件夹，至少素材还能进库

@@ -1,8 +1,8 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.4.1
-// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮
+// @version      1.5.0
+// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、完整作者资料卡、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -40,7 +40,7 @@
  * TODO（需要确认/补充的信息，见交付说明）：
  *   TODO-2: X 的 graphql operation 名与响应结构随官方改版可能变化，harvestTweets 做了递归
  *           兜底提取，但若 X 大改（如彻底换掉 extended_entities.media 字段名）需要同步更新。
- *   TODO-3: 未实现的既有脚本能力（按需再加）：批量勾选面板（抖音形态）、「已推送」徽标持久化。
+ * 1.4/1.5 已实现：批量勾选面板、已推送记录与媒体级状态、滚动加载、快速 API 与暂停/续传。
  */
 
 (function () {
@@ -137,6 +137,9 @@
    */
   const tweetCache = new Map();
   const TWEET_CACHE_LIMIT = 800;
+  const userCache = new Map();
+  const userIdCache = new Map();
+  const USER_CACHE_LIMIT = 500;
 
   const cacheTweet = (tweet) => {
     if (!tweet || !tweet.id) return;
@@ -149,11 +152,154 @@
     }
   };
 
+  const pickCount = (value) => {
+    if (value === undefined || value === null || value === '') return NaN;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : NaN;
+  };
+
+  /**
+   * 从 X 的 user result 读作者资料。GraphQL、RSC 载荷与 DOM 兜底共用同一套字段，
+   * 资料卡就不用区分数据来自哪个接口。
+   */
+  const readUserProfile = (raw) => {
+    const result = raw?.user_results?.result || raw;
+    if (!result || typeof result !== 'object') return null;
+    const legacy = result.legacy || {};
+    const core = result.core || {};
+    const rawHandle = legacy.screen_name || core.screen_name || result.screen_name || result.handle || '';
+    const handle = String(rawHandle || '').replace(/^@/, '').trim();
+    if (!handle) return null;
+    return {
+      restId: String(result.rest_id || legacy.id_str || result.userId || ''),
+      handle,
+      displayName: String(legacy.name || core.name || result.name || result.displayName || '').trim(),
+      avatar: String(legacy.profile_image_url_https || core.profile_image_url || result.avatar || '').trim(),
+      description: String(legacy.description || core.description || result.description || '').trim(),
+      location: String(legacy.location || result.location || '').trim(),
+      website: String(legacy.url || result.website || '').trim(),
+      joined: String(legacy.created_at || core.created_at || result.joined || '').trim(),
+      joinedText: String(result.joinedText || '').trim(),
+      followers: pickCount(legacy.followers_count ?? core.followers_count ?? result.followers),
+      following: pickCount(legacy.friends_count ?? core.friends_count ?? result.following),
+      tweets: pickCount(legacy.statuses_count ?? result.tweets),
+      mediaCount: pickCount(legacy.media_count ?? result.mediaCount),
+      likes: pickCount(legacy.favourites_count ?? result.likes),
+      verified: Boolean(legacy.verified || core.verified || result.is_blue_verified || result.verified),
+      protected: Boolean(legacy.protected || result.protected),
+      updatedAt: Date.now()
+    };
+  };
+
+  const cacheUser = (raw) => {
+    try {
+      const profile = readUserProfile(raw);
+      if (!profile) return null;
+      const key = profile.handle.toLowerCase();
+      const prev = userCache.get(key) || {};
+      const merged = Object.assign({}, prev);
+      for (const field of Object.keys(profile)) {
+        const value = profile[field];
+        if (value === undefined || value === null || value === '') continue;
+        if (typeof value === 'number' && Number.isNaN(value)) continue;
+        merged[field] = value;
+      }
+      userCache.set(key, merged);
+      if (merged.restId) userIdCache.set(String(merged.restId), key);
+      while (userCache.size > USER_CACHE_LIMIT) {
+        const oldest = userCache.keys().next().value;
+        userCache.delete(oldest);
+      }
+      return merged;
+    } catch (err) {
+      log.debug('cacheUser failed', err);
+      return null;
+    }
+  };
+
+  const getUserProfile = (handle) => {
+    const key = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    return key ? (userCache.get(key) || null) : null;
+  };
+
   // 新版前端请求域从 x.com/i/api 换成 api.x.com，前缀不能写死
   const TWEET_API_PATTERN = /\/(?:i\/api\/)?graphql\/[^/]+\//;
-  const TWEET_API_OPS = /(TweetDetail|TweetResultByRestId|UserTweets|UserTweetsAndReplies|UserMedia|UserPhotoTimeline|UserVideoTimeline|UserOriginals?Timeline|UserRepliesTimeline|UserRepostsTimeline|UserArticlesTweets|UserHighlightsTweets|UserLikes|Bookmarks|HomeTimeline|HomeLatestTimeline|HomeTimelineRelease)/;
+  const TWEET_API_OPS = /(TweetDetail|TweetResultByRestId|UserTweets|UserTweetsAndReplies|UserMedia|UserPhotoTimeline|UserVideoTimeline|UserOriginals?Timeline|UserRepliesTimeline|UserRepostsTimeline|UserArticlesTweets|UserHighlightsTweets|UserLikes|Bookmarks|HomeTimeline|HomeLatestTimeline|HomeTimelineRelease|SearchTimeline|SearchAdaptive|ListLatestTweetsTimeline|ListTweetsTimeline|ListTimeline|UserTweetsTimeline|UserHomeTimeline)/;
+  const USER_API_OPS = /(UserByScreenName|UserByRestId|UserByScreenNameV2|UserSuspended|UserUnavailable)/;
 
   const isTweetApiUrl = (url) => TWEET_API_PATTERN.test(url) && TWEET_API_OPS.test(url);
+  const isUserApiUrl = (url) => TWEET_API_PATTERN.test(url) && USER_API_OPS.test(url);
+  const isHarvestableApiUrl = (url) => isTweetApiUrl(url) || isUserApiUrl(url);
+
+  const GRAPHQL_PATH_RE = /\/(?:i\/api\/)?graphql\/([^/?#]+)\/([^/?#]+)/i;
+  const graphqlOps = new Map();
+
+  const headersToObject = (headers) => {
+    const out = {};
+    if (!headers) return out;
+    try {
+      if (Array.isArray(headers)) {
+        headers.forEach((pair) => {
+          if (pair && pair.length >= 2) out[String(pair[0]).toLowerCase()] = String(pair[1]);
+        });
+      } else if (typeof headers.forEach === 'function') {
+        headers.forEach((value, key) => { out[String(key).toLowerCase()] = String(value); });
+      } else if (typeof headers === 'object') {
+        Object.keys(headers).forEach((key) => {
+          const value = headers[key];
+          if (value !== undefined && value !== null) out[String(key).toLowerCase()] = String(value);
+        });
+      }
+    } catch (err) {
+      log.debug('headersToObject failed', err);
+    }
+    return out;
+  };
+
+  const requestHeadersToObject = (input, init) => {
+    const out = {};
+    try {
+      if (input && typeof input === 'object' && input.headers) Object.assign(out, headersToObject(input.headers));
+      if (init && init.headers) Object.assign(out, headersToObject(init.headers));
+    } catch (err) { /* noop */ }
+    return out;
+  };
+
+  /**
+   * 记录页面自己发出的 GraphQL 操作配置（queryId、原始 variables、请求头）。
+   * 不长期硬编码 queryId：X 改版本后 id 会变；快速 API 只复用页面当前会话里已捕获的配置。
+   */
+  const recordGraphqlOperation = (url, rawHeaders) => {
+    try {
+      const full = new URL(url, location.href);
+      const match = full.pathname.match(GRAPHQL_PATH_RE);
+      if (!match) return null;
+      const queryId = match[1];
+      const operationName = match[2];
+      const params = new URLSearchParams(full.search);
+      let variables = {};
+      try { variables = JSON.parse(params.get('variables') || '{}') || {}; } catch (err) { variables = {}; }
+      const prev = graphqlOps.get(operationName) || {};
+      const headers = Object.assign({}, prev.headers || {}, headersToObject(rawHeaders));
+      const entry = {
+        queryId,
+        operationName,
+        origin: full.origin,
+        pathname: full.pathname,
+        search: full.search,
+        variables,
+        headers,
+        pagePath: location.pathname,
+        capturedAt: Date.now()
+      };
+      graphqlOps.set(operationName, entry);
+      if (!prev.operationName) console.info(`[x-eagle] 捕获 X 接口操作：${operationName}（${queryId}）`);
+      return entry;
+    } catch (err) {
+      log.debug('recordGraphqlOperation failed', err);
+      return null;
+    }
+  };
 
   const unwrapTweet = (node) => {
     // TweetDetail 的新形态会把主体包在 { tweet: {...} } 里，剥开一层再认
@@ -229,6 +375,7 @@
       }
 
       const userResult = node?.core?.user_results?.result || node?.core?.user || null;
+      if (userResult) cacheUser(userResult);
       const innerHandle = inner ? getScreenNameFromUserResult(inner?.core?.user_results?.result || inner?.core?.user) : '';
       const textLegacy = textSource?.legacy || {};
       const textDetails = textSource?.details || {};
@@ -291,11 +438,48 @@
     }
   };
 
+  /**
+   * 从 GraphQL / RSC 载荷里收集作者资料（UserByScreenName、UserTweets 带的 user_results 等）。
+   * 只读带 screen_name 的 user result，不碰推文正文。
+   */
+  const harvestUsersFromJson = (json) => {
+    try {
+      let count = 0;
+      const found = new Set();
+      const visit = (node, depth) => {
+        if (!node || typeof node !== 'object' || depth > 24 || count >= 100) return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item, depth + 1);
+          return;
+        }
+        const legacy = node.legacy && typeof node.legacy === 'object' ? node.legacy : null;
+        const core = node.core && typeof node.core === 'object' ? node.core : null;
+        if ((legacy?.screen_name || core?.screen_name) && !legacy?.full_text) {
+          const profile = cacheUser(node);
+          if (profile && !found.has(profile.handle.toLowerCase())) {
+            found.add(profile.handle.toLowerCase());
+            count += 1;
+          }
+          return;
+        }
+        for (const key of Object.keys(node)) {
+          if (key === 'legacy' || key === 'core') continue;
+          visit(node[key], depth + 1);
+        }
+      };
+      visit(json, 0);
+    } catch (err) {
+      log.debug('harvestUsersFromJson failed', err);
+    }
+  };
+
   const harvestJsonText = (text) => {
     try {
       if (!text || text.length > 10 * 1024 * 1024) return;
       if (text.charCodeAt(0) === 65279) text = text.slice(1);
-      harvestTweets(JSON.parse(text));
+      const json = JSON.parse(text);
+      harvestTweets(json);
+      harvestUsersFromJson(json);
     } catch (err) {
       log.debug('harvestJsonText failed', err);
     }
@@ -315,6 +499,7 @@
       const out = new Map();
       collectTweets(json, out, 0);
       out.forEach((tweet) => cacheTweet(tweet));
+      harvestUsersFromJson(json);
       if (out.size) console.info(`[x-eagle] 初始状态解析到 ${out.size} 条推文数据`);
     } catch (err) {
       log.debug('harvestInitialState failed', err);
@@ -349,6 +534,7 @@
                   const out = new Map();
                   collectTweets(obj, out, 0);
                   out.forEach((tweet) => { cacheTweet(tweet); got += 1; });
+                  harvestUsersFromJson(obj);
                 } catch (err) { /* 单段解析失败不影响其它段 */ }
                 m = re.exec(code);
               }
@@ -392,6 +578,7 @@
                 try {
                   const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
                   collectTweets(obj, out, 0);
+                  harvestUsersFromJson(obj);
                 } catch (err) { /* 单段解析失败不影响其它段 */ }
                 m = re.exec(code);
               }
@@ -427,19 +614,29 @@
     const originalFetch = pageWindow.fetch;
     if (typeof originalFetch === 'function') {
       pageWindow.fetch = function hookedFetch(...args) {
+        if (pageWindow.__xEagleInternalFetch) {
+          return originalFetch.apply(this, args);
+        }
+        const input = args[0];
+        const url = typeof input === 'string' ? input : String((input && input.url) || '');
+        try {
+          if (url && /\/graphql\//i.test(url)) {
+            recordGraphqlOperation(url, requestHeadersToObject(input, args[1]));
+          }
+        } catch (err) {
+          log.debug('fetch record op failed', err);
+        }
         const promise = originalFetch.apply(this, args);
         try {
-          const input = args[0];
-          const url = typeof input === 'string' ? input : String((input && input.url) || '');
-          if (url && /graphql|TweetDetail/i.test(url)) {
-            console.info('[x-eagle] fetch:', url.slice(0, 200));
-          }
-          if (isTweetApiUrl(url)) {
-            console.info('[x-eagle] 拦截 graphql：', url);
+          if (isHarvestableApiUrl(url)) {
+            log.debug('拦截 graphql：', url.slice(0, 200));
             promise.then((res) => {
               try {
                 if (!res || !res.clone) return;
-                res.clone().json().then(harvestTweets).catch(() => {});
+                res.clone().json().then((json) => {
+                  harvestTweets(json);
+                  harvestUsersFromJson(json);
+                }).catch(() => {});
               } catch (err) {
                 log.debug('fetch harvest failed', err);
               }
@@ -456,17 +653,32 @@
     if (XHR && XHR.prototype && typeof XHR.prototype.open === 'function') {
       const origOpen = XHR.prototype.open;
       const origSend = XHR.prototype.send;
+      const origSetHeader = XHR.prototype.setRequestHeader;
       XHR.prototype.open = function (method, url, ...rest) {
         try {
           const xhrUrl = String(url || '');
-          if (/graphql|TweetDetail/i.test(xhrUrl)) {
-            console.info('[x-eagle] xhr:', xhrUrl.slice(0, 200));
-          }
-          this.__xEagleWatch = isTweetApiUrl(xhrUrl);
+          this.__xEagleUrl = xhrUrl;
+          this.__xEagleHeaders = {};
+          this.__xEagleGraphql = /\/graphql\//i.test(xhrUrl);
+          this.__xEagleWatch = isHarvestableApiUrl(xhrUrl);
+          if (this.__xEagleGraphql) log.debug('xhr graphql：', xhrUrl.slice(0, 200));
         } catch (err) { /* noop */ }
         return origOpen.call(this, method, url, ...rest);
       };
+      if (typeof origSetHeader === 'function') {
+        XHR.prototype.setRequestHeader = function (name, value) {
+          try {
+            if (this.__xEagleHeaders) this.__xEagleHeaders[String(name).toLowerCase()] = String(value);
+          } catch (err) { /* noop */ }
+          return origSetHeader.call(this, name, value);
+        };
+      }
       XHR.prototype.send = function (...args) {
+        try {
+          if (this.__xEagleGraphql) recordGraphqlOperation(this.__xEagleUrl, this.__xEagleHeaders || {});
+        } catch (err) {
+          log.debug('xhr record op failed', err);
+        }
         if (this.__xEagleWatch) {
           this.addEventListener('load', () => {
             try {
@@ -1395,7 +1607,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-batch-avatar{width:42px;height:42px;border-radius:50%;object-fit:cover;flex:0 0 auto;background:rgba(255,255,255,0.1);}
 .x-eagle-batch-author-info{min-width:0;flex:1;}
 .x-eagle-batch-author-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.x-eagle-batch-author-sub{font-size:11px;color:rgba(255,255,255,0.55);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .x-eagle-batch-author-sub{font-size:11px;color:rgba(255,255,255,0.55);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .x-eagle-batch-verified{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:50%;background:#1d9bf0;color:#fff;font-size:9px;font-weight:700;vertical-align:middle;}
+  .x-eagle-batch-bio{font-size:11px;line-height:1.45;color:rgba(255,255,255,0.72);margin-top:5px;white-space:pre-wrap;word-break:break-word;max-height:64px;overflow:hidden;}
+  .x-eagle-batch-details{font-size:10.5px;line-height:1.4;color:rgba(255,255,255,0.48);margin-top:4px;word-break:break-word;}
 .x-eagle-batch-controls{display:flex;flex-direction:column;gap:8px;margin-bottom:10px;}
 .x-eagle-batch-control{display:flex;align-items:center;gap:8px;font-size:12px;color:rgba(255,255,255,0.65);}
 .x-eagle-batch-select{flex:1;min-width:0;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;outline:none;}
@@ -1416,13 +1631,15 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-batch-text{font-size:12px;line-height:1.4;color:rgba(255,255,255,0.9);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;}
 .x-eagle-batch-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:5px;font-size:10.5px;color:rgba(255,255,255,0.48);}
 .x-eagle-batch-badge{display:inline-flex;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,0.08);color:rgba(255,255,255,0.6);}
-.x-eagle-batch-badge-pushed{background:rgba(0,186,124,0.16);color:#58d8a6;}
+  .x-eagle-batch-badge-pushed{background:rgba(0,186,124,0.16);color:#58d8a6;}
+  .x-eagle-batch-badge-partial{background:rgba(255,176,32,0.16);color:#ffcc66;}
 .x-eagle-batch-row-btn{flex:0 0 auto;padding:5px 8px;border-radius:14px;border:1px solid rgba(29,155,240,0.5);background:rgba(29,155,240,0.12);color:#9fd7ff;font-size:11px;cursor:pointer;white-space:nowrap;}
 .x-eagle-batch-row-btn:hover{background:rgba(29,155,240,0.24);color:#fff;}
 .x-eagle-batch-row-btn:disabled{opacity:0.45;cursor:not-allowed;}
-.x-eagle-batch-footer{display:flex;gap:8px;align-items:center;margin-top:4px;}
-.x-eagle-batch-footer .x-eagle-primary{flex:1 1 auto;}
-.x-eagle-batch-stop{flex:0 0 auto;min-width:auto;}
+  .x-eagle-batch-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px;}
+  .x-eagle-batch-footer .x-eagle-primary{flex:1 1 auto;}
+  .x-eagle-batch-stop{flex:0 0 auto;min-width:auto;}
+  .x-eagle-batch-pause{flex:0 0 auto;min-width:auto;}
 .x-eagle-batch-progress{min-height:16px;margin-top:7px;font-size:10.5px;line-height:1.5;color:rgba(255,255,255,0.55);white-space:pre-wrap;}
 `;
     document.head.appendChild(style);
@@ -2183,7 +2400,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const silent = opts.silent === true;
     if (!tweet) {
       if (!silent) showToast('❌ 没读到作品数据，请刷新页面后重试（或先打开该作品的详情页）');
-      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], stopped: false, processed: 0, total: 0 };
+      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], doneTasks: [], stopped: false, processed: 0, total: 0 };
     }
     const tasks = buildTasks(tweet);
     if (tasks.length === 0) {
@@ -2192,7 +2409,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
           ? '❌ 只拿到图片之外的占位：视频直链需等页面数据（刷新或滚动一次再试）'
           : '❌ 没有解析到可推送的图片/视频直链');
       }
-      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], stopped: false, processed: 0, total: 0 };
+      return { ok: false, saved: 0, skipped: 0, failed: 0, committed: [], doneTasks: [], stopped: false, processed: 0, total: 0 };
     }
     const tags = Array.isArray(config.tags) ? config.tags.filter(Boolean) : [];
     if (config.authorAsTag) {
@@ -2225,8 +2442,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     // 两段式（与小红书 1.4.0 相同）：先把所有文件「提交」给 Eagle（只是入 Eagle 自己的
     // 下载队列，与 X 页面无关），下载由 Eagle 本地并发完成；全部提交后再统一确认入库。
     const committed = [];
+    const skippedTasks = [];
     let done = 0;
     for (const task of tasks) {
+      if (opts.isPaused) {
+        await pauseWait({ isPaused: opts.isPaused, shouldStop: opts.shouldStop });
+      }
       if (opts.shouldStop && opts.shouldStop()) {
         stopped = true;
         break;
@@ -2234,6 +2455,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       try {
         if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
           skipped += 1;
+          skippedTasks.push(task);
         } else {
           const payload = {
             url: task.url,
@@ -2275,6 +2497,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       // 每条完成都刷新进度：Eagle 侧慢/超时时用户能看到在动，而不是像「卡死」
       if (!silent) showToast(`正在推送到 Eagle（${done}/${tasks.length}）...`, 60000);
     }
+    const doneTasks = committed.concat(skippedTasks);
+    if (doneTasks.length > 0) recordPushedTasks(tweet, doneTasks);
     if (!silent) {
       const parts = [];
       if (saved > 0) parts.push(`${saved} 成功`);
@@ -2301,7 +2525,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         })
         .catch(() => {});
     }
-    return { ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, stopped, processed, total: tasks.length };
+    return { ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks, stopped, processed, total: tasks.length };
   };
 
   const pushCurrentToEagle = async () => {
@@ -2340,6 +2564,16 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   let batchProgressEl = null;
   let batchStopBtnEl = null;
   let batchRefreshBtnEl = null;
+  let batchPauseBtnEl = null;
+  let batchScope = 'current';
+  let batchFetchMode = 'scroll';
+  const batchPool = new Map();
+  let batchLoading = false;
+  let batchPaused = false;
+  let batchPauseSupported = false;
+  let batchLoadHref = '';
+  const BATCH_POOL_MAX = 500;
+  const BATCH_FETCH_PAGE_SLEEP = 550;
   const batchFilter = {
     ignorePushed: true,
     ignoreRetweets: false,
@@ -2434,6 +2668,787 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     return `${parsed.base}?format=${ext}&name=small`;
   };
 
+  // ══ 批量面板 v2/v3：范围、作者资料、媒体级进度、滚动/API 获取、暂停续传 ══
+
+  const BATCH_SCOPE_OPTIONS = [
+    { value: 'current', label: '当前推文列表' },
+    { value: 'recent20', label: '最近 20 条' },
+    { value: 'recent50', label: '最近 50 条' },
+    { value: 'recent100', label: '最近 100 条' },
+    { value: 'authorAll', label: '作者全部作品（最多 500 条）' }
+  ];
+  const BATCH_FETCH_OPTIONS = [
+    { value: 'scroll', label: '页面滚动（稳定）' },
+    { value: 'api', label: '快速 API（实验）' }
+  ];
+  const scopeToLimit = (scope) => {
+    if (scope === 'authorAll') return BATCH_POOL_MAX;
+    const match = String(scope || '').match(/^recent(\d+)$/);
+    if (!match) return 0;
+    return Math.min(Math.max(Number(match[1]) || 0, 1), BATCH_POOL_MAX);
+  };
+  const scopeLabel = (scope) => {
+    const found = BATCH_SCOPE_OPTIONS.find((entry) => entry.value === scope);
+    return found ? found.label : String(scope || '');
+  };
+  const fetchModeLabel = (mode) => {
+    const found = BATCH_FETCH_OPTIONS.find((entry) => entry.value === mode);
+    return found ? found.label : String(mode || '');
+  };
+
+  const RESERVED_HANDLES = new Set([
+    'home', 'explore', 'search', 'notifications', 'messages', 'settings', 'i',
+    'compose', 'bookmarks', 'communities', 'lists', 'premium', 'login', 'signup',
+    'tos', 'privacy', 'intent', 'share', 'hashtag', 'jobs', 'download', 'account',
+    'analytics', 'status', 'x'
+  ]);
+  const getProfileHandleFromLocation = () => {
+    try {
+      if (isStatusDetailPage()) return '';
+      const first = String(location.pathname || '').split('/').filter(Boolean)[0] || '';
+      if (!first || RESERVED_HANDLES.has(first.toLowerCase())) return '';
+      return decodeURIComponent(first).replace(/^@/, '');
+    } catch (err) {
+      return '';
+    }
+  };
+
+  const parseCompactCount = (text) => {
+    const raw = String(text == null ? '' : text).replace(/,/g, '').trim();
+    const match = raw.match(/(\d+(?:\.\d+)?)\s*([KMB万亿]?)/i);
+    if (!match) return NaN;
+    const num = parseFloat(match[1]);
+    if (!Number.isFinite(num)) return NaN;
+    const unit = String(match[2] || '').toUpperCase();
+    const factor = unit === 'K' ? 1e3
+      : unit === 'M' ? 1e6
+        : unit === 'B' ? 1e9
+          : unit === '万' ? 1e4
+            : unit === '亿' ? 1e8 : 1;
+    return Math.round(num * factor);
+  };
+
+  const formatCount = (value) => {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '';
+    if (num >= 1e8) return `${(num / 1e8).toFixed(1).replace(/\.0$/, '')}亿`;
+    if (num >= 1e4) return `${(num / 1e4).toFixed(1).replace(/\.0$/, '')}万`;
+    return num.toLocaleString('en-US');
+  };
+
+  const formatJoinedDate = (profile) => {
+    if (!profile) return '';
+    if (profile.joined) {
+      const date = formatTime(profile.joined);
+      if (date && date.length >= 6) {
+        return `${date.slice(0, 4)}年${Number(date.slice(4, 6))}月加入`;
+      }
+    }
+    if (profile.joinedText) return String(profile.joinedText).replace(/^Joined\s+/i, '').trim();
+    return '';
+  };
+
+  const hasProfileValue = (value) => value !== undefined && value !== null && value !== ''
+    && !(typeof value === 'number' && Number.isNaN(value));
+
+  /** 只在浏览器当前确实打开该用户主页时从 DOM 读资料，避免把时间线上某位作者的推文当成他的完整资料 */
+  const refreshProfileFromDom = (handleArg) => {
+    try {
+      const locationHandle = getProfileHandleFromLocation();
+      const explicit = String(handleArg || '').replace(/^@/, '').trim();
+      const handle = explicit || locationHandle;
+      if (!handle) return null;
+      if (!locationHandle || handle.toLowerCase() !== locationHandle.toLowerCase()) {
+        return getUserProfile(handle);
+      }
+      const main = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main') || document.body;
+      if (!main) return null;
+      const dom = { handle };
+
+      const anchors = Array.from(main.querySelectorAll('a[href]'));
+      const photoLink = anchors.find((a) => String(a.getAttribute('href') || '') === `/${handle}/photo`);
+      const photoImg = photoLink && photoLink.querySelector('img[src*="profile_images"]');
+      const avatarImg = photoImg || main.querySelector('img[src*="profile_images"]');
+      if (avatarImg && avatarImg.src) dom.avatar = String(avatarImg.src);
+
+      const userNameEl = main.querySelector('[data-testid="UserName"]');
+      if (userNameEl) {
+        const lines = String(userNameEl.innerText || userNameEl.textContent || '')
+          .split('\n').map((line) => line.trim()).filter(Boolean);
+        const display = lines.find((line) => line && !line.startsWith('@'));
+        if (display) dom.displayName = display;
+        if (userNameEl.querySelector('[data-testid="icon-verified"], svg[data-testid="icon-verified"]')) dom.verified = true;
+      }
+      const descriptionEl = main.querySelector('[data-testid="UserDescription"]');
+      if (descriptionEl && descriptionEl.textContent) dom.description = descriptionEl.textContent.trim();
+      const locationEl = main.querySelector('[data-testid="UserLocation"]');
+      if (locationEl && locationEl.textContent) dom.location = locationEl.textContent.trim();
+      const joinEl = main.querySelector('[data-testid="UserJoinDate"]');
+      if (joinEl && joinEl.textContent) dom.joinedText = joinEl.textContent.trim();
+      const websiteEl = main.querySelector('[data-testid="UserUrl"]');
+      if (websiteEl) {
+        const link = websiteEl.querySelector('a[href]');
+        const href = link ? String(link.getAttribute('href') || '') : '';
+        const text = String(websiteEl.textContent || '').trim();
+        if (href && /^https?:\/\//i.test(href)) dom.website = href;
+        else if (text) dom.website = text;
+      }
+
+      const findLinkCount = (suffixes) => {
+        for (const anchor of anchors) {
+          const href = String(anchor.getAttribute('href') || '');
+          if (!suffixes.some((suffix) => href === `/${handle}${suffix}` || href.startsWith(`/${handle}${suffix}?`))) continue;
+          const text = `${anchor.innerText || anchor.textContent || ''} ${anchor.getAttribute('aria-label') || ''}`;
+          const parsed = parseCompactCount(text);
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return NaN;
+      };
+      const followers = findLinkCount(['/followers', '/verified_followers']);
+      const following = findLinkCount(['/following']);
+      if (Number.isFinite(followers)) dom.followers = followers;
+      if (Number.isFinite(following)) dom.following = following;
+
+      const prev = getUserProfile(handle) || {};
+      const merged = Object.assign({}, prev);
+      Object.keys(dom).forEach((key) => {
+        const value = dom[key];
+        if (!hasProfileValue(value)) return;
+        if (!hasProfileValue(merged[key]) || key === 'verified') merged[key] = value;
+      });
+      merged.handle = handle;
+      merged.updatedAt = Date.now();
+      const cacheKey = handle.toLowerCase();
+      userCache.set(cacheKey, merged);
+      if (merged.restId) userIdCache.set(String(merged.restId), cacheKey);
+      while (userCache.size > USER_CACHE_LIMIT) {
+        const oldest = userCache.keys().next().value;
+        userCache.delete(oldest);
+      }
+      return merged;
+    } catch (err) {
+      log.debug('refreshProfileFromDom failed', err);
+      return getUserProfile(handleArg);
+    }
+  };
+
+  const MEDIA_PUSHED_KEY = 'xPushedMedia';
+  let pushedMediaStore = null;
+  const loadPushedMedia = () => {
+    if (pushedMediaStore) return pushedMediaStore;
+    try {
+      const raw = GM_getValue(MEDIA_PUSHED_KEY, {});
+      pushedMediaStore = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch (err) {
+      pushedMediaStore = {};
+    }
+    return pushedMediaStore;
+  };
+  const persistPushedMedia = () => {
+    try {
+      const store = loadPushedMedia();
+      const keys = Object.keys(store);
+      while (keys.length > 800) {
+        const oldest = keys.shift();
+        delete store[oldest];
+      }
+      GM_setValue(MEDIA_PUSHED_KEY, store);
+    } catch (err) {
+      log.debug('persistPushedMedia failed', err);
+    }
+  };
+  const getMediaProgress = (tweet, id) => {
+    const tweetId = String(id || getTweetId(tweet) || '');
+    const tasks = tweet ? buildTasks(tweet) : [];
+    const total = tasks.length;
+    if (!tweetId || total === 0) return { total, pushed: 0, all: false, partial: false };
+    if (loadPushedIds().has(tweetId)) return { total, pushed: total, all: true, partial: false };
+    const rec = loadPushedMedia()[tweetId];
+    const set = new Set(Array.isArray(rec) ? rec.map(Number) : []);
+    let pushed = 0;
+    for (const task of tasks) if (set.has(Number(task.index))) pushed += 1;
+    return { total, pushed, all: pushed >= total, partial: pushed > 0 && pushed < total };
+  };
+  const syncItemProgress = (item) => {
+    if (!item) return item;
+    const progress = getMediaProgress(item.tweet, item.id);
+    item.mediaProgress = progress;
+    item.pushed = progress.all;
+    item.pushedCount = progress.pushed;
+    return item;
+  };
+  const recordPushedTasks = (tweet, tasks) => {
+    try {
+      const tweetId = String(getTweetId(tweet) || '');
+      const list = Array.isArray(tasks) ? tasks.filter((task) => task && Number.isFinite(Number(task.index))) : [];
+      if (!tweetId || list.length === 0) return;
+      const store = loadPushedMedia();
+      const set = new Set(Array.isArray(store[tweetId]) ? store[tweetId].map(Number) : []);
+      for (const task of list) set.add(Number(task.index));
+      store[tweetId] = Array.from(set).sort((a, b) => a - b);
+      persistPushedMedia();
+      const progress = getMediaProgress(tweet, tweetId);
+      if (progress.all) markPushed(tweetId);
+    } catch (err) {
+      log.debug('recordPushedTasks failed', err);
+    }
+  };
+
+  const makeBatchItemFromTweet = (tweet, options) => {
+    if (!tweet) return null;
+    const opts = options || {};
+    const id = String(tweet.id || opts.id || '');
+    if (!id) return null;
+    const tasks = buildTasks(tweet);
+    if (tasks.length === 0) return null;
+    const media = Array.isArray(tweet.media) ? tweet.media : [];
+    const images = media.filter((m) => !mediaIsVideo(m)).length;
+    const videos = media.filter((m) => mediaIsVideo(m)).length;
+    const handle = tweetAuthor(tweet) || opts.fallbackHandle || '';
+    const profile = handle ? getUserProfile(handle) : null;
+    const avatar = opts.avatar || profile?.avatar || '';
+    return {
+      id,
+      tweet,
+      article: opts.article || null,
+      handle,
+      isRetweet: Boolean(opts.isRetweet) || Boolean(tweet.isRetweet),
+      images,
+      videos,
+      mediaCount: tasks.length,
+      avatar,
+      pushed: false
+    };
+  };
+
+  const rememberBatchItems = (items, options) => {
+    const opts = options || {};
+    const filterHandle = String(opts.filterHandle || '').toLowerCase();
+    const limit = Math.min(Number(opts.limit) || BATCH_POOL_MAX, BATCH_POOL_MAX);
+    let added = 0;
+    for (const item of items || []) {
+      if (!item || !item.id) continue;
+      if (filterHandle && String(item.handle || '').toLowerCase() !== filterHandle) continue;
+      const prev = batchPool.get(item.id);
+      if (prev) {
+        if (!prev.avatar && item.avatar) prev.avatar = item.avatar;
+        if (!prev.article && item.article) prev.article = item.article;
+        let prevCount = 0;
+        let newCount = 0;
+        try { prevCount = buildTasks(prev.tweet).length; } catch (err) { prevCount = 0; }
+        try { newCount = buildTasks(item.tweet).length; } catch (err) { newCount = 0; }
+        const newIsRicher = newCount > prevCount
+          || (newCount === prevCount && item.tweet && !item.tweet.domOnly && prev.tweet && prev.tweet.domOnly);
+        if (newIsRicher) {
+          item.avatar = item.avatar || prev.avatar;
+          if (!item.article) item.article = prev.article;
+          batchPool.set(item.id, item);
+        }
+        continue;
+      }
+      if (batchPool.size >= limit) break;
+      batchPool.set(item.id, item);
+      added += 1;
+    }
+    return added;
+  };
+
+  const enrichPoolItem = (item) => {
+    if (!item || !item.id) return item;
+    const cached = tweetCache.get(item.id);
+    if (!cached) return item;
+    let currentCount = 0;
+    try { currentCount = buildTasks(item.tweet).length; } catch (err) { currentCount = 0; }
+    let cachedCount = 0;
+    try { cachedCount = buildTasks(cached).length; } catch (err) { cachedCount = 0; }
+    if (cachedCount > currentCount || (cachedCount >= currentCount && item.tweet?.domOnly)) {
+      const rebuilt = makeBatchItemFromTweet(cached, {
+        id: item.id,
+        avatar: item.avatar,
+        fallbackHandle: item.handle,
+        isRetweet: item.isRetweet,
+        article: item.article
+      });
+      if (rebuilt) {
+        batchPool.set(item.id, rebuilt);
+        return rebuilt;
+      }
+    }
+    return item;
+  };
+
+  const pauseWait = async (opts) => {
+    const options = opts || {};
+    if (typeof options.isPaused !== 'function') return;
+    let waiting = false;
+    while (options.isPaused()) {
+      if (options.shouldStop && options.shouldStop()) return;
+      if (!waiting) {
+        waiting = true;
+        if (typeof options.onPause === 'function') {
+          try { options.onPause(); } catch (err) { /* noop */ }
+        }
+        if (batchProgress) {
+          if (batchProgress._resumeMessage === undefined) batchProgress._resumeMessage = batchProgress.message || '';
+          batchProgress.paused = true;
+          batchProgress.message = '已暂停（点「继续」续传）...';
+        }
+        if (batchPauseBtnEl) batchPauseBtnEl.textContent = '继续';
+        updateBatchProgressUi();
+      }
+      await sleep(200);
+    }
+    if (waiting) {
+      if (batchProgress) {
+        batchProgress.paused = false;
+        if (batchProgress._resumeMessage !== undefined) {
+          batchProgress.message = batchProgress._resumeMessage;
+          delete batchProgress._resumeMessage;
+        }
+      }
+      if (batchPauseBtnEl) batchPauseBtnEl.textContent = '暂停';
+      updateBatchProgressUi();
+      if (typeof options.onResume === 'function') {
+        try { options.onResume(); } catch (err) { /* noop */ }
+      }
+    }
+  };
+
+  /**
+   * 从时间线响应里按条目顺序取推文。
+   * 旧版是 timeline.instructions/TimelineAddEntries；新版可能走别的包装，交给 collectTweets 兜底。
+   */
+  const collectTimelineTweets = (json) => {
+    const tweets = [];
+    const seen = new Set();
+    const pushResult = (result) => {
+      if (!result) return;
+      let tweet = null;
+      try { tweet = normalizeTweet(result); } catch (err) { tweet = null; }
+      if (!tweet || seen.has(tweet.id)) return;
+      seen.add(tweet.id);
+      cacheTweet(tweet);
+      tweets.push(tweet);
+    };
+    const visitEntry = (entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      const content = entry.content && typeof entry.content === 'object' ? entry.content : null;
+      if (content) {
+        if (content.entryType === 'TimelineTimelineModule' && Array.isArray(content.items)) {
+          content.items.forEach((item) => {
+            const inner = item?.item || item;
+            const result = inner?.itemContent?.tweet_results?.result;
+            if (result) pushResult(result);
+          });
+          return;
+        }
+        const result = content.itemContent?.tweet_results?.result;
+        if (result) {
+          pushResult(result);
+          return;
+        }
+      }
+      const fallback = entry.item?.itemContent?.tweet_results?.result;
+      if (fallback) pushResult(fallback);
+    };
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        node.forEach(visit);
+        return;
+      }
+      if (node.type === 'TimelineAddEntries' && Array.isArray(node.entries)) {
+        node.entries.forEach(visitEntry);
+        return;
+      }
+      if (node.type === 'TimelineAddToModule' && Array.isArray(node.moduleItems)) {
+        node.moduleItems.forEach(visitEntry);
+        return;
+      }
+      for (const key of Object.keys(node)) {
+        if (key === 'legacy' || key === 'tweet_results' || key === 'user_results') continue;
+        visit(node[key]);
+      }
+    };
+    try { visit(json); } catch (err) { log.debug('collectTimelineTweets failed', err); }
+    if (tweets.length === 0) {
+      try {
+        const out = new Map();
+        collectTweets(json, out, 0);
+        out.forEach((tweet) => {
+          if (seen.has(tweet.id)) return;
+          seen.add(tweet.id);
+          cacheTweet(tweet);
+          tweets.push(tweet);
+        });
+      } catch (err) { /* noop */ }
+    }
+    return tweets;
+  };
+
+  const collectNextCursor = (json) => {
+    let cursor = '';
+    const visit = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 26) return;
+      if (Array.isArray(node)) {
+        node.forEach((item) => visit(item, depth + 1));
+        return;
+      }
+      if (node.cursorType === 'Bottom' && typeof node.value === 'string' && node.value) cursor = node.value;
+      for (const key of Object.keys(node)) {
+        if (key === 'legacy' || key === 'user_results') continue;
+        visit(node[key], depth + 1);
+      }
+    };
+    try { visit(json, 0); } catch (err) { log.debug('collectNextCursor failed', err); }
+    return cursor;
+  };
+
+  const getCookieValue = (name) => {
+    try {
+      const pattern = new RegExp(`(?:^|; )${String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=([^;]*)`);
+      const match = document.cookie.match(pattern);
+      return match ? decodeURIComponent(match[1]) : '';
+    } catch (err) {
+      return '';
+    }
+  };
+
+  let apiCooldownUntil = 0;
+  const FORBIDDEN_API_HEADERS = new Set([
+    'cookie', 'host', 'content-length', 'connection', 'origin', 'referer', 'user-agent',
+    'accept-encoding', 'priority', 'te', 'upgrade-insecure-requests', 'dnt',
+    'if-none-match', 'if-modified-since', 'range'
+  ]);
+  const requestGraphqlPage = async (op, variablesPatch) => {
+    if (Date.now() < apiCooldownUntil) {
+      throw new Error('X 接口限流冷却中，请稍后再试或切换为滚动加载');
+    }
+    if (!op || !op.origin || !op.pathname || !op.queryId) throw new Error('缺少可用的 X 接口配置');
+    const vars = Object.assign({}, op.variables || {}, variablesPatch || {});
+    const params = new URLSearchParams();
+    params.set('variables', JSON.stringify(vars));
+    try {
+      new URLSearchParams(op.search || '').forEach((value, key) => {
+        if (key !== 'variables') params.set(key, value);
+      });
+    } catch (err) { /* noop */ }
+    const url = `${op.origin}${op.pathname}?${params.toString()}`;
+    const headers = {};
+    for (const [key, value] of Object.entries(op.headers || {})) {
+      const lower = key.toLowerCase();
+      if (!value || FORBIDDEN_API_HEADERS.has(lower) || lower.startsWith('sec-')) continue;
+      headers[lower] = String(value);
+    }
+    if (!headers['x-csrf-token']) {
+      const ct0 = getCookieValue('ct0');
+      if (ct0) headers['x-csrf-token'] = ct0;
+    }
+    if (!headers['x-twitter-active-user']) headers['x-twitter-active-user'] = 'yes';
+    const pageWindow = getPageWindow();
+    const fetcher = pageWindow && typeof pageWindow.fetch === 'function'
+      ? pageWindow.fetch.bind(pageWindow)
+      : fetch.bind(window);
+    let response;
+    try {
+      pageWindow.__xEagleInternalFetch = true;
+      response = await fetcher(url, {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+        cache: 'no-store'
+      });
+    } finally {
+      try { pageWindow.__xEagleInternalFetch = false; } catch (err) { /* noop */ }
+    }
+    if (!response || !response.ok) {
+      if (response && response.status === 429) {
+        apiCooldownUntil = Date.now() + 60000;
+        throw new Error('X 接口限流（429），60 秒内不要用快速获取');
+      }
+      if (response && (response.status === 401 || response.status === 403)) {
+        throw new Error(`X 接口鉴权失败（${response.status}），请刷新页面或切换为滚动加载`);
+      }
+      throw new Error(`X 接口请求失败（${response ? response.status : '无响应'}）`);
+    }
+    return response.json();
+  };
+
+  const getProfileUserId = (handle, op) => {
+    const lower = String(handle || '').toLowerCase();
+    if (!lower) return '';
+    try {
+      refreshProfileFromDom(handle);
+      const profile = getUserProfile(handle);
+      if (profile?.restId) return String(profile.restId);
+      for (const item of batchPool.values()) {
+        if (String(item?.handle || '').toLowerCase() === lower && item?.tweet?.userId) return String(item.tweet.userId);
+      }
+      for (const tweet of tweetCache.values()) {
+        if (tweetAuthor(tweet).toLowerCase() === lower && tweet.userId) return String(tweet.userId);
+      }
+      if (op?.variables?.userId && op.pagePath) {
+        const pathHandle = String(op.pagePath).split('/').filter(Boolean)[0] || '';
+        if (pathHandle.toLowerCase() === lower) return String(op.variables.userId);
+      }
+    } catch (err) {
+      log.debug('getProfileUserId failed', err);
+    }
+    return '';
+  };
+
+  const loadBatchViaApi = async ({ scope, limit }) => {
+    const profileHandle = getProfileHandleFromLocation();
+    const preferred = profileHandle
+      ? ['UserTweets', 'UserTweetsAndReplies', 'UserMedia', 'UserPhotoTimeline', 'UserVideoTimeline']
+      : ['HomeTimeline', 'HomeLatestTimeline', 'HomeTimelineRelease'];
+    let op = null;
+    for (const name of preferred) {
+      const entry = graphqlOps.get(name);
+      if (entry && entry.queryId && entry.pathname) {
+        op = entry;
+        break;
+      }
+    }
+    if (!op) {
+      throw new Error(profileHandle
+        ? '尚未捕获到该主页的 UserTweets / UserMedia 请求（先刷新或滚动一下页面再试）'
+        : '尚未捕获到首页时间线请求（先刷新或滚动一下页面再试）');
+    }
+    let userId = '';
+    if (profileHandle) {
+      userId = getProfileUserId(profileHandle, op);
+      if (!userId) throw new Error('未拿到作者 ID（快速 API 需要页面先捕获作者请求；先刷新主页或改用滚动加载）');
+    }
+    const target = Math.min(limit, BATCH_POOL_MAX);
+    const seen = new Set();
+    let cursor = '';
+    let pages = 0;
+    let noMediaPages = 0;
+    const MAX_PAGES = 30;
+    while (batchPool.size < target && pages < MAX_PAGES) {
+      await pauseWait({
+        isPaused: () => batchPauseSupported && batchPaused,
+        shouldStop: () => batchStopRequested
+      });
+      if (batchStopRequested) break;
+      if (Date.now() < apiCooldownUntil) {
+        throw new Error('X 接口限流冷却中，请稍后再试或切换为滚动加载');
+      }
+      const variablesPatch = { cursor: cursor || undefined };
+      if (profileHandle) variablesPatch.userId = userId;
+      if (op.variables && Object.prototype.hasOwnProperty.call(op.variables, 'includePromotedContent')) {
+        variablesPatch.includePromotedContent = false;
+      }
+      let json;
+      try {
+        json = await requestGraphqlPage(op, variablesPatch);
+      } catch (err) {
+        if (pages === 0) throw err;
+        log.warn('快速 API 分页失败，保留已取到的结果', err);
+        break;
+      }
+      pages += 1;
+      const tweets = collectTimelineTweets(json);
+      harvestUsersFromJson(json);
+      const pageItems = [];
+      for (const tweet of tweets) {
+        if (seen.has(tweet.id)) continue;
+        seen.add(tweet.id);
+        if (profileHandle && tweetAuthor(tweet).toLowerCase() !== profileHandle.toLowerCase()) continue;
+        if (buildTasks(tweet).length === 0) continue;
+        const item = makeBatchItemFromTweet(tweet, {
+          fallbackHandle: tweetAuthor(tweet) || profileHandle || '',
+          isRetweet: Boolean(tweet.isRetweet)
+        });
+        if (item) pageItems.push(item);
+      }
+      const added = rememberBatchItems(pageItems, { filterHandle: profileHandle, limit: target });
+      noMediaPages = added > 0 ? 0 : noMediaPages + 1;
+      cursor = collectNextCursor(json);
+      if (batchProgress) {
+        batchProgress.message = `快速 API 获取中：第 ${pages} 页，已找到 ${batchPool.size} 条（目标 ${target} 条）...`;
+        updateBatchProgressUi();
+      }
+      refreshBatchItems();
+      if (panelOpen) {
+        renderPanel();
+        applyCardPosition();
+      }
+      if (!cursor || noMediaPages >= 3 || batchPool.size >= target) break;
+      await sleep(BATCH_FETCH_PAGE_SLEEP);
+    }
+    if (batchPool.size === 0 && !batchStopRequested) {
+      throw new Error('快速 API 没解析到含图片/视频的推文（可能接口结构变化，可切换为滚动加载）');
+    }
+  };
+
+  const loadBatchViaScroll = async ({ scope, limit }) => {
+    const profileHandle = getProfileHandleFromLocation();
+    if (scope === 'authorAll' && !profileHandle) {
+      throw new Error('“作者全部作品”需要先打开某个作者的主页（/作者名）');
+    }
+    const target = Math.min(limit || BATCH_POOL_MAX, BATCH_POOL_MAX);
+    const startY = window.scrollY || 0;
+    try {
+      let noProgress = 0;
+      let iterations = 0;
+      const maxIterations = 250;
+      while (batchPool.size < target && iterations < maxIterations) {
+        await pauseWait({
+          isPaused: () => batchPauseSupported && batchPaused,
+          shouldStop: () => batchStopRequested
+        });
+        if (batchStopRequested) break;
+        const items = collectBatchItems();
+        const added = rememberBatchItems(items, { filterHandle: profileHandle, limit: target });
+        if (added > 0) {
+          noProgress = 0;
+          refreshBatchItems();
+          if (panelOpen) {
+            renderPanel();
+            applyCardPosition();
+          }
+        } else {
+          noProgress += 1;
+        }
+        if (batchProgress) {
+          batchProgress.message = `滚动加载中：已找到 ${batchPool.size} 条（目标 ${target} 条）...`;
+          updateBatchProgressUi();
+        }
+        if (batchPool.size >= target) break;
+        const beforeHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+        window.scrollTo(0, beforeHeight);
+        let waited = 0;
+        while (waited < 2400 && !batchStopRequested && !batchPaused) {
+          await sleep(200);
+          waited += 200;
+          const nowHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+          if (nowHeight > beforeHeight) break;
+        }
+        iterations += 1;
+        if (noProgress >= 6) break;
+      }
+    } finally {
+      try { window.scrollTo(0, startY); } catch (err) { /* noop */ }
+    }
+    if (batchPool.size === 0 && !batchStopRequested) {
+      throw new Error('滚动加载没找到含图片/视频的推文（可能需要先登录或当前页面没有更多内容）');
+    }
+  };
+
+  const startBatchLoad = async (optsArg) => {
+    if (batchBusy) return;
+    const opts = optsArg || {};
+    const scope = opts.scope || batchScope;
+    const mode = opts.mode || batchFetchMode;
+    const limit = scopeToLimit(scope);
+    if (scope === 'current' || limit <= 0) {
+      refreshBatchItems();
+      if (panelOpen) renderPanel();
+      return;
+    }
+    const profileHandle = getProfileHandleFromLocation();
+    if (scope === 'authorAll' && !profileHandle) {
+      showToast('“作者全部作品”需要先打开某个作者的主页（/作者名）', 3500);
+      return;
+    }
+    batchBusy = true;
+    batchLoading = true;
+    batchPauseSupported = true;
+    batchPaused = false;
+    batchStopRequested = false;
+    batchLoadHref = location.href;
+    batchPool.clear();
+    batchItems = [];
+    batchSelected.clear();
+    batchKnownIds.clear();
+    batchListKey = '';
+    batchProgress = {
+      running: true,
+      loading: true,
+      paused: false,
+      totalTweets: limit,
+      doneTweets: 0,
+      totalMedia: 0,
+      doneMedia: 0,
+      saved: 0,
+      skipped: 0,
+      failed: 0,
+      message: `开始获取：${scopeLabel(scope)}（${fetchModeLabel(mode)}）...`
+    };
+    if (panelOpen) {
+      renderPanel();
+      applyCardPosition();
+    } else {
+      updateBatchProgressUi();
+    }
+    let apiError = null;
+    let fallbackUsed = false;
+    try {
+      if (mode === 'api') {
+        try {
+          await loadBatchViaApi({ scope, limit });
+        } catch (err) {
+          apiError = err;
+          log.warn('快速 API 获取失败', err);
+          if (!batchStopRequested) {
+            batchFetchMode = 'scroll';
+            batchPaused = false;
+            if (batchProgress) {
+              batchProgress.message = `快速 API 不可用（${String((err && err.message) || err)}），改用滚动加载...`;
+              updateBatchProgressUi();
+            }
+            showToast(`快速 API 失败：${String((err && err.message) || err)}，已改用滚动加载`, 4000);
+            if (panelOpen) {
+              renderPanel();
+              applyCardPosition();
+            }
+            await loadBatchViaScroll({ scope, limit });
+            fallbackUsed = true;
+          }
+        }
+      } else {
+        await loadBatchViaScroll({ scope, limit });
+      }
+    } catch (err) {
+      log.warn('批量获取失败', err);
+      showToast(`获取失败：${String((err && err.message) || err)}`, 4000);
+    } finally {
+      const stopped = batchStopRequested;
+      batchBusy = false;
+      batchLoading = false;
+      batchPauseSupported = false;
+      batchPaused = false;
+      batchStopRequested = false;
+      if (location.href !== batchLoadHref) {
+        batchPool.clear();
+        batchItems = [];
+        batchSelected.clear();
+        batchKnownIds.clear();
+        batchListKey = '';
+      }
+      if (batchProgress) {
+        batchProgress.running = false;
+        batchProgress.loading = false;
+        batchProgress.paused = false;
+        batchProgress.stopped = stopped;
+        batchProgress.message = stopped ? '已停止获取' : `已加载 ${batchPool.size} 条（范围：${scopeLabel(scope)}）`;
+        if (fallbackUsed) batchProgress.message += ' · 快速 API 已回退滚动加载';
+      }
+      if (panelOpen) {
+        renderPanel();
+        applyCardPosition();
+      } else {
+        updateBatchProgressUi();
+      }
+      if (apiError && !fallbackUsed && !stopped && batchProgress) {
+        batchProgress.message += `（快速 API 失败：${String((apiError && apiError.message) || apiError)}）`;
+        updateBatchProgressUi();
+      }
+    }
+  };
+
   const collectBatchItems = () => {
     const articles = collectTweetArticles();
     const seen = new Set();
@@ -2454,23 +3469,19 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         tasks = domTasks;
       }
       if (!tweet || tasks.length === 0) return;
-      const media = Array.isArray(tweet.media) ? tweet.media : [];
-      const images = media.filter((m) => !mediaIsVideo(m)).length;
-      const videos = media.filter((m) => mediaIsVideo(m)).length;
       const handle = tweetAuthor(tweet) || link.handle || '';
       const isRetweet = Boolean(tweet.isRetweet) || Boolean(article.querySelector('[data-testid="socialContext"]'));
-      items.push({
+      const item = makeBatchItemFromTweet(tweet, {
         id,
-        tweet,
         article,
-        handle,
         isRetweet,
-        images,
-        videos,
-        mediaCount: tasks.length,
-        pushed: loadPushedIds().has(id),
+        fallbackHandle: handle,
         avatar: findAuthorAvatar(article, handle)
       });
+      if (item) {
+        syncItemProgress(item);
+        items.push(item);
+      }
     });
     return items;
   };
@@ -2484,9 +3495,22 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   });
 
   const refreshBatchItems = () => {
-    const all = collectBatchItems();
+    let all;
+    if (batchScope === 'current') {
+      all = collectBatchItems();
+    } else {
+      all = Array.from(batchPool.values())
+        .map((item) => enrichPoolItem(item))
+        .map((item) => syncItemProgress(item));
+    }
     const filtered = applyBatchFilters(all);
-    const key = [location.href, batchFilter.ignorePushed, batchFilter.ignoreRetweets, batchFilter.mediaOnly].join('|');
+    const key = [
+      location.href,
+      batchScope,
+      batchFilter.ignorePushed,
+      batchFilter.ignoreRetweets,
+      batchFilter.mediaOnly
+    ].join('|');
     if (key !== batchListKey) {
       batchListKey = key;
       batchKnownIds = new Set(filtered.map((item) => item.id));
@@ -2510,7 +3534,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (!batchPushBtnEl) return;
     const chosen = batchItems.filter((item) => batchSelected.has(item.id));
     const count = chosen.reduce((sum, item) => sum + item.mediaCount, 0);
-    batchPushBtnEl.textContent = batchBusy ? '推送中...' : `推送到 Eagle（${count} 个媒体文件）`;
+    batchPushBtnEl.textContent = batchLoading
+      ? '正在获取列表...'
+      : batchBusy ? '推送中...' : `推送到 Eagle（${count} 个媒体文件）`;
     batchPushBtnEl.disabled = batchBusy || count === 0;
     if (batchMasterEl) {
       const total = batchItems.length;
@@ -2522,6 +3548,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (batchStopBtnEl) {
       batchStopBtnEl.style.display = batchBusy ? '' : 'none';
       batchStopBtnEl.disabled = batchBusy && batchStopRequested;
+    }
+    if (batchPauseBtnEl) {
+      const showPause = batchBusy && batchPauseSupported;
+      batchPauseBtnEl.style.display = showPause ? '' : 'none';
+      batchPauseBtnEl.textContent = batchPaused ? '继续' : '暂停';
+      batchPauseBtnEl.disabled = !showPause || batchStopRequested;
     }
     if (batchRefreshBtnEl) batchRefreshBtnEl.disabled = batchBusy;
     if (cardEl) {
@@ -2542,8 +3574,13 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const item = batchItems.find((it) => it.id === String(id));
     const badge = row.querySelector('.x-eagle-batch-badge');
     if (!badge || !item) return;
-    badge.textContent = item.pushed ? '已推送' : '未推送';
-    badge.classList.toggle('x-eagle-batch-badge-pushed', Boolean(item.pushed));
+    syncItemProgress(item);
+    const progress = item.mediaProgress || getMediaProgress(item.tweet, item.id);
+    badge.textContent = progress.all
+      ? '已推送'
+      : progress.partial ? `已推 ${progress.pushed}/${progress.total}` : '未推送';
+    badge.classList.toggle('x-eagle-batch-badge-pushed', Boolean(progress.all));
+    badge.classList.toggle('x-eagle-batch-badge-partial', Boolean(progress.partial));
   };
 
   const pushSingleBatchItem = async (id) => {
@@ -2555,6 +3592,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (!item) return;
     batchBusy = true;
     batchStopRequested = false;
+    batchPauseSupported = true;
+    batchPaused = false;
     batchProgress = {
       running: true,
       stopped: false,
@@ -2572,6 +3611,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     try {
       const result = await pushTweet(item.tweet, {
         silent: false,
+        isPaused: () => batchPauseSupported && batchPaused,
+        shouldStop: () => batchStopRequested,
         onProgress: (p) => {
           batchProgress.doneMedia = p.done || 0;
           batchProgress.message = `推送中：${p.done || 0}/${item.mediaCount} 个媒体...`;
@@ -2580,10 +3621,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       });
       batchProgress.doneMedia = result?.processed || item.mediaCount;
       batchProgress.doneTweets = 1;
-      if (result && !result.stopped && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
-        item.pushed = true;
-        markPushed(item.id);
-        updateBatchRowStatus(item.id);
+      syncItemProgress(item);
+      updateBatchRowStatus(item.id);
+      if (result?.stopped) {
+        batchProgress.message = `已停止：本次成功 ${result.saved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}`;
+      } else if (result && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
         batchProgress.message = `已完成：成功 ${result.saved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}`;
       } else {
         batchProgress.message = `未完成：成功 ${result?.saved || 0}，跳过 ${result?.skipped || 0}，失败 ${result?.failed || 0}`;
@@ -2594,7 +3636,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     } finally {
       batchBusy = false;
       batchStopRequested = false;
+      batchPauseSupported = false;
+      batchPaused = false;
       batchProgress.running = false;
+      batchProgress.paused = false;
       updateBatchFooter();
       updateBatchProgressUi();
       if (panelOpen) renderPanel();
@@ -2611,9 +3656,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
     batchBusy = true;
     batchStopRequested = false;
+    batchPauseSupported = true;
+    batchPaused = false;
     batchProgress = {
       running: true,
       stopped: false,
+      paused: false,
       totalTweets: items.length,
       doneTweets: 0,
       totalMedia,
@@ -2645,6 +3693,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
             silent: true,
             confirm: false,
             batchKey,
+            isPaused: () => batchPauseSupported && batchPaused,
             shouldStop: () => batchStopRequested,
             onProgress: (p) => {
               batchProgress.doneMedia = mediaBase + (p.done || 0);
@@ -2657,11 +3706,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
           batchProgress.skipped += result.skipped || 0;
           batchProgress.failed += result.failed || 0;
           if (Array.isArray(result.committed) && result.committed.length > 0) committed.push(...result.committed);
+          syncItemProgress(item);
+          updateBatchRowStatus(item.id);
           if (!result.stopped && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
             okTweets += 1;
-            item.pushed = true;
-            markPushed(item.id);
-            updateBatchRowStatus(item.id);
             batchProgress.doneTweets = i + 1;
           } else if (!result.stopped) {
             failTweets += 1;
@@ -2683,8 +3731,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     } finally {
       batchBusy = false;
       batchStopRequested = false;
+      batchPauseSupported = false;
+      batchPaused = false;
     }
     batchProgress.running = false;
+    batchProgress.paused = false;
     batchProgress.stopped = stopped;
     const parts = [`成功 ${okTweets} 条`];
     if (failTweets > 0) parts.push(`失败 ${failTweets} 条`);
@@ -2707,47 +3758,145 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     }
   };
 
+  const profileFetchState = new Map();
+  const fetchProfileFromApi = async (handle) => {
+    const key = String(handle || '').replace(/^@/, '').trim().toLowerCase();
+    if (!key) return null;
+    if (Date.now() < apiCooldownUntil) return null;
+    const prev = profileFetchState.get(key);
+    if (prev && (prev.inFlight || Date.now() - prev.lastAttempt < 60000)) return null;
+    profileFetchState.set(key, { inFlight: true, lastAttempt: Date.now() });
+    try {
+      const opName = USER_API_OPS.UserByScreenName;
+      const captured = graphqlOps.get(opName) || graphqlOps.get('UserByScreenName');
+      const op = captured || {
+        name: opName,
+        operationName: 'UserByScreenName',
+        queryId: opName,
+        origin: location.origin,
+        pathname: `/i/api/graphql/${opName}/UserByScreenName`,
+        search: '',
+        headers: {},
+        variables: { withSafetyModeUserFields: true }
+      };
+      const json = await requestGraphqlPage(op, { screen_name: key });
+      const result = json?.data?.user?.result || json?.data?.user || null;
+      if (result) cacheUser(result);
+      harvestUsersFromJson(json);
+      return getUserProfile(key);
+    } catch (err) {
+      log.debug('fetchProfileFromApi failed', err);
+      return null;
+    } finally {
+      profileFetchState.set(key, { inFlight: false, lastAttempt: Date.now() });
+    }
+  };
+
   const renderBatchPanel = () => {
     batchPushBtnEl = null;
     batchMasterEl = null;
     batchProgressEl = null;
     batchStopBtnEl = null;
     batchRefreshBtnEl = null;
+    batchPauseBtnEl = null;
     const items = refreshBatchItems();
     const totalImages = items.reduce((sum, item) => sum + item.images, 0);
     const totalVideos = items.reduce((sum, item) => sum + item.videos, 0);
     const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
     const first = items[0] || null;
     const authors = new Set(items.map((item) => String(item.handle || '').toLowerCase()).filter(Boolean));
+    const singleAuthor = authors.size === 1 ? Array.from(authors)[0] : '';
+    const locationProfileHandle = getProfileHandleFromLocation();
+    const cardHandle = String(locationProfileHandle || singleAuthor || '').toLowerCase();
+    let cardProfile = null;
+    if (cardHandle) {
+      refreshProfileFromDom(cardHandle);
+      cardProfile = getUserProfile(cardHandle) || null;
+    }
+    if (cardHandle) {
+      const missing = !cardProfile
+        || !hasProfileValue(cardProfile.followers)
+        || !hasProfileValue(cardProfile.description);
+      if (missing) {
+        fetchProfileFromApi(cardHandle).then((fresh) => {
+          if (fresh && panelOpen && panelTab === 'batch') {
+            renderPanel();
+            applyCardPosition();
+          }
+        });
+      }
+    }
 
     const authorBox = document.createElement('div');
     authorBox.className = 'x-eagle-batch-author';
     const avatar = document.createElement('img');
     avatar.className = 'x-eagle-batch-avatar';
     avatar.alt = '';
-    if (first && first.avatar) avatar.src = first.avatar;
+    const avatarUrl = (cardProfile && cardProfile.avatar) || (first && first.avatar) || '';
+    if (avatarUrl) avatar.src = avatarUrl;
     else avatar.style.display = 'none';
     authorBox.appendChild(avatar);
     const authorInfo = document.createElement('div');
     authorInfo.className = 'x-eagle-batch-author-info';
     const authorName = document.createElement('div');
     authorName.className = 'x-eagle-batch-author-name';
-    authorName.textContent = first
-      ? (tweetDisplayName(first.tweet) || first.handle || '未知作者')
-      : '当前列表';
+    authorName.textContent = (cardProfile && cardProfile.displayName)
+      || (first ? (tweetDisplayName(first.tweet) || first.handle) : '')
+      || cardHandle || '当前列表';
+    if (cardProfile && cardProfile.verified) {
+      const verified = document.createElement('span');
+      verified.className = 'x-eagle-batch-verified';
+      verified.textContent = '✓';
+      authorName.appendChild(document.createTextNode(' '));
+      authorName.appendChild(verified);
+    }
     const authorSub = document.createElement('div');
     authorSub.className = 'x-eagle-batch-author-sub';
-    if (authors.size > 1) authorSub.textContent = `${authors.size} 位作者 · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
-    else if (first) authorSub.textContent = `@${first.handle || '未知账号'} · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
-    else authorSub.textContent = '当前页没有读到含图片/视频的推文';
+    if (cardProfile) {
+      const metrics = [];
+      if (hasProfileValue(cardProfile.tweets)) metrics.push(`${formatCount(cardProfile.tweets)} 推文`);
+      const following = formatCount(cardProfile.following);
+      if (following) metrics.push(`关注 ${following}`);
+      const followers = formatCount(cardProfile.followers);
+      if (followers) metrics.push(`粉丝 ${followers}`);
+      authorSub.textContent = `@${cardProfile.handle || cardHandle || first?.handle || '未知账号'}`
+        + (metrics.length ? ` · ${metrics.join(' · ')}` : '')
+        + ` · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
+    } else if (authors.size > 1) {
+      authorSub.textContent = `${authors.size} 位作者 · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
+    } else if (first || cardHandle) {
+      authorSub.textContent = `@${first?.handle || cardHandle || '未知账号'} · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
+    } else {
+      authorSub.textContent = '当前页没有读到含图片/视频的推文';
+    }
     authorInfo.appendChild(authorName);
     authorInfo.appendChild(authorSub);
+    if (cardProfile && cardProfile.description) {
+      const bio = document.createElement('div');
+      bio.className = 'x-eagle-batch-bio';
+      bio.textContent = String(cardProfile.description).trim();
+      authorInfo.appendChild(bio);
+    }
+    if (cardProfile) {
+      const details = [];
+      const joined = formatJoinedDate(cardProfile);
+      if (joined) details.push(joined);
+      if (cardProfile.location) details.push(String(cardProfile.location).trim());
+      if (cardProfile.website) details.push(String(cardProfile.website).trim());
+      const detailText = details.filter(Boolean).join(' · ');
+      if (detailText) {
+        const detailsEl = document.createElement('div');
+        detailsEl.className = 'x-eagle-batch-details';
+        detailsEl.textContent = detailText;
+        authorInfo.appendChild(detailsEl);
+      }
+    }
     authorBox.appendChild(authorInfo);
     cardEl.appendChild(authorBox);
 
     const controls = document.createElement('div');
     controls.className = 'x-eagle-batch-controls';
-    const addSelectField = (labelText, optionText, disabled) => {
+    const addSelectField = (labelText, options, value, disabled, onChange) => {
       const row = document.createElement('label');
       row.className = 'x-eagle-batch-control';
       const label = document.createElement('span');
@@ -2755,16 +3904,47 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       const select = document.createElement('select');
       select.className = 'x-eagle-batch-select';
       select.disabled = Boolean(disabled);
-      const option = document.createElement('option');
-      option.value = 'current';
-      option.textContent = optionText;
-      select.appendChild(option);
+      options.forEach((entry) => {
+        const option = document.createElement('option');
+        option.value = entry.value;
+        option.textContent = entry.label;
+        select.appendChild(option);
+      });
+      select.value = options.some((entry) => entry.value === value)
+        ? value
+        : (options[0] ? options[0].value : '');
+      select.addEventListener('change', () => {
+        if (batchBusy) {
+          select.value = value;
+          return;
+        }
+        onChange(select.value);
+      });
       row.appendChild(label);
       row.appendChild(select);
       controls.appendChild(row);
     };
-    addSelectField('下载范围：', '当前推文列表', false);
-    addSelectField('获取方式：', '当前已加载数据（v1）', true);
+    addSelectField('下载范围：', BATCH_SCOPE_OPTIONS, batchScope, batchBusy, (value) => {
+      if (value === 'authorAll' && !getProfileHandleFromLocation()) {
+        showToast('“作者全部作品”需要先打开某个作者的主页（/作者名）', 3500);
+        renderPanel();
+        return;
+      }
+      batchScope = value;
+      batchPool.clear();
+      batchItems = [];
+      batchSelected.clear();
+      batchKnownIds.clear();
+      batchListKey = '';
+      batchProgress = null;
+      renderPanel();
+      applyCardPosition();
+    });
+    addSelectField('获取方式：', BATCH_FETCH_OPTIONS, batchFetchMode, batchBusy, (value) => {
+      batchFetchMode = value;
+      if (value === 'api') showToast('快速 API 为实验功能，失败会自动回退到页面滚动', 3000);
+      renderPanel();
+    });
     cardEl.appendChild(controls);
 
     const filters = document.createElement('div');
@@ -2802,7 +3982,9 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const stats = document.createElement('div');
     stats.className = 'x-eagle-batch-stats';
     const statsText = document.createElement('span');
-    statsText.textContent = `找到 ${items.length} 条含图片/视频的推文`;
+    statsText.textContent = batchLoading
+      ? `正在获取（已找到 ${batchPool.size} 条）...`
+      : `找到 ${items.length} 条含图片/视频的推文`;
     const statsCounts = document.createElement('strong');
     statsCounts.textContent = `图片 ${totalImages} · 视频 ${totalVideos}`;
     statsText.appendChild(document.createTextNode(' '));
@@ -2825,12 +4007,16 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     allText.textContent = '全选';
     allLabel.appendChild(allText);
     stats.appendChild(allLabel);
-    const refreshBtn = makeButton('刷新列表', 'x-eagle-batch-row-btn', () => {
+    const refreshBtn = makeButton(batchScope === 'current' ? '刷新列表' : '获取列表', 'x-eagle-batch-row-btn', () => {
       if (batchBusy) return;
-      batchListKey = '';
-      batchKnownIds.clear();
-      batchSelected.clear();
-      renderPanel();
+      if (batchScope === 'current') {
+        batchListKey = '';
+        batchKnownIds.clear();
+        batchSelected.clear();
+        renderPanel();
+        return;
+      }
+      startBatchLoad({ scope: batchScope, mode: batchFetchMode }).then();
     });
     batchRefreshBtnEl = refreshBtn;
     stats.appendChild(refreshBtn);
@@ -2841,7 +4027,15 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'x-eagle-state-msg';
-      empty.textContent = '当前列表没有符合条件的推文。先滚动 X 页面加载更多，再点「刷新列表」；也可以取消勾选筛选条件。';
+      if (batchLoading) {
+        empty.textContent = `正在获取「${scopeLabel(batchScope)}」（${fetchModeLabel(batchFetchMode)}）...`;
+      } else if (batchScope === 'current') {
+        empty.textContent = '当前列表没有符合条件的推文。先滚动 X 页面加载更多，再点「刷新列表」；也可以取消勾选筛选条件。';
+      } else if (batchPool.size === 0) {
+        empty.textContent = `还没有获取「${scopeLabel(batchScope)}」。选好下载范围和获取方式后，点击上方「获取列表」；滚动加载完成后页面会回到原位置。`;
+      } else {
+        empty.textContent = '已获取到的列表在当前筛选条件下没有推文，取消筛选条件（如「忽略已推送」）再试试。';
+      }
       list.appendChild(empty);
     }
     items.forEach((item) => {
@@ -2887,8 +4081,13 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       if (item.videos > 0) meta.appendChild(document.createTextNode(`视频 ${item.videos}`));
       if (item.isRetweet) meta.appendChild(document.createTextNode('转推'));
       const badge = document.createElement('span');
-      badge.className = 'x-eagle-batch-badge' + (item.pushed ? ' x-eagle-batch-badge-pushed' : '');
-      badge.textContent = item.pushed ? '已推送' : '未推送';
+      const progress = item.mediaProgress || getMediaProgress(item.tweet, item.id);
+      badge.className = 'x-eagle-batch-badge'
+        + (progress.all ? ' x-eagle-batch-badge-pushed' : '')
+        + (progress.partial ? ' x-eagle-batch-badge-partial' : '');
+      badge.textContent = progress.all
+        ? '已推送'
+        : progress.partial ? `已推 ${progress.pushed}/${progress.total}` : '未推送';
       meta.appendChild(badge);
       body.appendChild(text);
       body.appendChild(meta);
@@ -2908,10 +4107,32 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const pushBtn = makeButton('推送到 Eagle', 'x-eagle-primary', () => { runBatchPanelPush().then(); });
     batchPushBtnEl = pushBtn;
     footer.appendChild(pushBtn);
+    const pauseBtn = makeButton('暂停', 'x-eagle-mini x-eagle-batch-pause', () => {
+      if (!batchBusy || !batchPauseSupported) return;
+      batchPaused = !batchPaused;
+      if (batchPaused) {
+        if (batchProgress) {
+          if (batchProgress._resumeMessage === undefined) batchProgress._resumeMessage = batchProgress.message || '';
+          batchProgress.paused = true;
+          batchProgress.message = '已暂停（点「继续」续传）...';
+        }
+      } else if (batchProgress) {
+        batchProgress.paused = false;
+        if (batchProgress._resumeMessage !== undefined) {
+          batchProgress.message = batchProgress._resumeMessage;
+          delete batchProgress._resumeMessage;
+        }
+      }
+      pauseBtn.textContent = batchPaused ? '继续' : '暂停';
+      updateBatchProgressUi();
+    });
+    pauseBtn.style.display = 'none';
+    batchPauseBtnEl = pauseBtn;
+    footer.appendChild(pauseBtn);
     const stopBtn = makeButton('停止', 'x-eagle-mini x-eagle-batch-stop', () => {
       if (!batchBusy) return;
       batchStopRequested = true;
-      if (batchProgress) batchProgress.message = '正在停止（当前请求完成后停止）...';
+      if (batchProgress) batchProgress.message = batchPaused ? '正在停止...' : '正在停止（当前步骤完成后停止）...';
       updateBatchProgressUi();
       batchStopBtnEl.disabled = true;
     });
@@ -3341,12 +4562,22 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     if (!id) return;
     loadPushedIds().add(String(id));
     persistPushedIds();
-    if (config.pushedBadge === false) return;
+    batchPool.forEach((entry) => {
+      if (String(entry.tweet.id) === String(id)) syncItemProgress(entry);
+    });
     try {
-      document.querySelectorAll(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`).forEach((el) => el.classList.add('x-eagle-inline-pushed'));
+      document.querySelectorAll(`.x-eagle-inline[data-xeagle-tweetid="${id}"]`).forEach((el) => {
+        el.dataset.xeaglePushed = '1';
+        if (config.pushedBadge !== false) el.classList.add('x-eagle-inline-pushed');
+      });
     } catch (err) {
       log.debug('markPushed dom failed', err);
     }
+  };
+  const markInlinePushed = (btn, id) => {
+    if (!btn) return;
+    btn.dataset.xeaglePushed = '1';
+    if (config.pushedBadge !== false) btn.classList.add('x-eagle-inline-pushed');
   };
 
   const attachInlineButton = (article) => {
@@ -3364,6 +4595,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         return;
       }
       const btn = buildInlineButton();
+      btn.dataset.xeagleTweetId = String(id);
+      if (loadPushedIds().has(String(id))) {
+        markInlinePushed(btn, id);
+      }
       btn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -3376,7 +4611,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         host.insertBefore(buildCheckButton(id, article), host.firstElementChild);
       }
       host.appendChild(btn);
-      if (config.pushedBadge !== false && loadPushedIds().has(String(id))) btn.classList.add('x-eagle-inline-pushed');
       article.dataset[INLINE_MARK] = 'on';
       if (handle) log.debug('inline button attached', id, handle);
     } catch (err) {
@@ -3398,7 +4632,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         return;
       }
       const result = await pushTweet(resolved.tweet);
-      if (result && (result.saved > 0 || result.skipped > 0)) markPushed(id);
+      if (result && (result.saved > 0 || result.skipped > 0)) {
+        markPushed(id);
+        markInlinePushed(article.querySelector('.x-eagle-inline'), id);
+      }
     } catch (err) {
       log.error('inline push failed', err);
       showToast(`❌ 推送出错：${String((err && err.message) || err)}`, 8000);
@@ -3443,6 +4680,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         const result = await pushTweet(list[i].tweet);
         if (result && (result.saved > 0 || result.skipped > 0)) {
           markPushed(list[i].id);
+          markInlinePushed(document.querySelector(`.x-eagle-inline[data-xeagle-tweetid="${list[i].id}"]`), list[i].id);
           ok += 1;
         } else {
           fail += 1;
@@ -3654,8 +4892,11 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       lastHref = location.href;
       tweetCacheForPanel = null;
       if (panelTab === 'batch' && isStatusDetailPage()) panelTab = 'single';
+      batchPool.clear();
       batchListKey = '';
       batchKnownIds.clear();
+      batchProgress = null;
+      batchLoadHref = '';
       if (!batchBusy) {
         batchSelected.clear();
         batchItems = [];

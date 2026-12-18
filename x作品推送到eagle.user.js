@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.7.0
+// @version      1.7.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2672,6 +2672,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
   let batchJumpCursorId = '';
   let batchJumpHistory = [];
   let batchJumpTimer = null;
+  let batchJumping = false;
   const BATCH_POOL_MAX = 500;
   const BATCH_FETCH_PAGE_SLEEP = 550;
   const batchFilter = {
@@ -3669,26 +3670,21 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return null;
   };
 
-  const jumpToNextUnpushed = () => {
-    if (batchBusy || batchLoading) {
-      showToast('正在处理中，请稍候', 2000);
-      return;
-    }
-    if (!getProfileHandleFromLocation()) {
-      showToast('请先打开某个作者的主页（/作者名）再使用「跳转到未推送」', 3500);
-      return;
-    }
+  const buildItemPermalink = (item) => {
+    const id = String(item?.id || getTweetId(item?.tweet) || '');
+    if (!id) return '';
+    const handle = String(item?.handle || tweetAuthor(item?.tweet) || getProfileHandleFromLocation() || '')
+      .trim()
+      .replace(/^@/, '');
+    return handle ? `https://x.com/${handle}/status/${id}` : `https://x.com/i/web/status/${id}`;
+  };
+
+  const collectJumpTarget = () => {
     refreshBatchItems();
-    updateBatchFooter();
     const all = batchAllItems || [];
     const unpushed = all.filter((item) => !getMediaProgress(item.tweet, item.id).all);
     const candidates = unpushed.filter(isJumpEligible);
-    if (candidates.length === 0) {
-      showToast(unpushed.length > 0
-        ? '未推送推文都被「跳过图片 / 跳过视频」过滤掉了，请调整设置或列表'
-        : '当前列表没有未推送的推文', 3000);
-      return;
-    }
+    if (candidates.length === 0) return { all, unpushed, candidates, chosen: null, anchorIndex: -1 };
     let anchorIndex = -1;
     if (batchJumpCursorId) {
       anchorIndex = all.findIndex((item) => item.id === batchJumpCursorId);
@@ -3726,41 +3722,106 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         }
       }
     }
-    if (!chosen) {
-      showToast(config.jumpNoUp === true
-        ? '下方没有符合条件的未推送推文（已开启不向上跳转）'
-        : '当前列表没有符合条件的未推送推文', 3000);
+    return { all, unpushed, candidates, chosen, anchorIndex };
+  };
+
+  const scrollAndFindJumpArticle = async (item, direction, maxSteps) => {
+    const id = String(item?.id || '');
+    const step = Math.max(320, Math.round(window.innerHeight * 0.85));
+    for (let i = 0; i < maxSteps; i += 1) {
+      const found = findRenderedArticle(id);
+      if (found) return found;
+      if (item.article && item.article.isConnected) return item.article;
+      window.scrollBy({ top: direction * step, left: 0, behavior: 'auto' });
+      await sleep(i === 0 ? 800 : 1000);
+    }
+    return findRenderedArticle(id) || null;
+  };
+
+  const jumpToNextUnpushed = async () => {
+    if (batchJumping) return;
+    if (batchBusy || batchLoading) {
+      showToast('正在处理中，请稍候', 2000);
       return;
     }
-    batchJumpCursorId = chosen.id;
-    batchJumpHistory.push(chosen.id);
-    if (batchJumpHistory.length > 50) batchJumpHistory.shift();
-    console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 候选=${candidates.length} 跳过图片=${config.jumpSkipImages === true} 跳过视频=${config.jumpSkipVideos === true} 不向上=${config.jumpNoUp === true}`);
-    const article = findRenderedArticle(chosen.id)
-      || (chosen.article && chosen.article.isConnected ? chosen.article : null);
-    if (article) {
-      try {
-        article.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } catch (err) {
-        article.scrollIntoView();
+    if (!getProfileHandleFromLocation()) {
+      showToast('请先打开某个作者的主页（/作者名）再使用「跳转到未推送」', 3500);
+      return;
+    }
+    batchJumping = true;
+    if (batchJumpBtnEl) {
+      batchJumpBtnEl.disabled = true;
+      batchJumpBtnEl.textContent = '定位中...';
+    }
+    try {
+      let target = collectJumpTarget();
+      // 当前页面的作品都在「当前列表」里：已加载的作品没有未推送时，向下滚动让 X 继续加载。
+      if (!target.chosen && batchScope === 'current') {
+        for (let step = 0; step < 8 && !target.chosen; step += 1) {
+          window.scrollBy({ top: Math.max(320, Math.round(window.innerHeight * 0.85)), left: 0, behavior: 'auto' });
+          await sleep(1100);
+          target = collectJumpTarget();
+        }
       }
-      article.classList.remove('x-eagle-jump-focus');
-      // 重新触发高亮动画
-      void article.offsetWidth;
-      article.classList.add('x-eagle-jump-focus');
-      clearTimeout(batchJumpTimer);
-      batchJumpTimer = setTimeout(() => {
-        try { article.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
-      }, 3200);
-      showToast(`已定位到下一条未推送推文（共 ${candidates.length} 条未推送）`, 2200);
-      return;
-    }
-    const url = buildWebsite(chosen.tweet);
-    if (url && /^https?:\/\//i.test(url)) {
-      showToast('该推文未在当前页面渲染，已打开它的详情页', 3000);
-      window.open(url, '_blank', 'noopener');
-    } else {
-      showToast('没找到这条推文在页面上的位置，请滚动页面后重试', 3000);
+      const { all, unpushed, candidates, chosen, anchorIndex } = target;
+      if (!chosen) {
+        let msg;
+        if (unpushed.length > 0) {
+          msg = '未推送推文都被「跳过图片 / 跳过视频」过滤掉了，请调整设置或列表';
+        } else if (batchScope === 'current') {
+          msg = '已向下加载更多，仍没有找到未推送的推文';
+        } else if (config.jumpNoUp === true) {
+          msg = '下方没有符合条件的未推送推文（已开启不向上跳转）';
+        } else {
+          msg = '当前列表没有符合条件的未推送推文';
+        }
+        showToast(msg, 3000);
+        return;
+      }
+      batchJumpCursorId = chosen.id;
+      batchJumpHistory.push(chosen.id);
+      if (batchJumpHistory.length > 50) batchJumpHistory.shift();
+      let article = findRenderedArticle(chosen.id)
+        || (chosen.article && chosen.article.isConnected ? chosen.article : null);
+      if (!article) {
+        const chosenIndex = all.findIndex((item) => item.id === chosen.id);
+        const direction = anchorIndex >= 0 && chosenIndex >= 0 && chosenIndex < anchorIndex ? -1 : 1;
+        // 目标已在列表里但当前时间线没渲染：先尝试滚动让 X 把它加载出来，找不到再去详情页。
+        article = await scrollAndFindJumpArticle(chosen, direction, 8);
+      }
+      console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 候选=${candidates.length} 跳过图片=${config.jumpSkipImages === true} 跳过视频=${config.jumpSkipVideos === true} 不向上=${config.jumpNoUp === true}`);
+      if (article) {
+        try {
+          article.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch (err) {
+          article.scrollIntoView();
+        }
+        article.classList.remove('x-eagle-jump-focus');
+        // 重新触发高亮动画
+        void article.offsetWidth;
+        article.classList.add('x-eagle-jump-focus');
+        clearTimeout(batchJumpTimer);
+        batchJumpTimer = setTimeout(() => {
+          try { article.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
+        }, 3200);
+        showToast(`已定位到下一条未推送推文（共 ${candidates.length} 条未推送）`, 2200);
+        return;
+      }
+      const url = buildItemPermalink(chosen);
+      if (url) {
+        showToast('该推文未在当前时间线加载，正在跳转到它的详情页', 3000);
+        // 同标签跳转，避免浏览器拦截 window.open 后「点了没反应」。
+        window.location.href = url;
+      } else {
+        showToast('没找到这条推文在页面上的位置，请滚动页面后重试', 3000);
+      }
+    } catch (err) {
+      console.warn('[x-eagle] 跳转到未推送失败', err);
+      showToast('跳转失败，请刷新页面后重试', 2500);
+    } finally {
+      batchJumping = false;
+      if (batchJumpBtnEl) batchJumpBtnEl.textContent = '跳转到未推送';
+      updateBatchFooter();
     }
   };
 
@@ -3791,10 +3852,21 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
     if (batchRefreshBtnEl) batchRefreshBtnEl.disabled = batchBusy;
     if (batchJumpBtnEl) {
-      batchJumpBtnEl.disabled = batchBusy || batchLoading || batchUnpushedCount === 0;
-      batchJumpBtnEl.title = batchUnpushedCount > 0
-        ? `在作者主页定位到下一条未推送的推文（当前 ${batchUnpushedCount} 条符合跳转条件）`
-        : '当前列表没有符合跳转条件的未推送推文';
+      const canLoadMore = batchScope === 'current';
+      if (batchJumping) {
+        batchJumpBtnEl.disabled = true;
+        batchJumpBtnEl.textContent = '定位中...';
+      } else {
+        batchJumpBtnEl.textContent = '跳转到未推送';
+        batchJumpBtnEl.disabled = batchBusy || batchLoading || (batchUnpushedCount === 0 && !canLoadMore);
+      }
+      batchJumpBtnEl.title = batchJumping
+        ? '正在定位下一条未推送推文...'
+        : batchUnpushedCount > 0
+          ? `在作者主页定位到下一条未推送的推文（当前 ${batchUnpushedCount} 条符合跳转条件）`
+          : canLoadMore
+            ? '当前已加载列表没有可跳转的未推送推文；点击会向下加载更多再查找'
+            : '当前列表没有符合跳转条件的未推送推文';
     }
     if (cardEl) {
       cardEl.querySelectorAll('.x-eagle-batch-row-btn').forEach((btn) => { btn.disabled = batchBusy; });

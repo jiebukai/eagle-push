@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.6.0
+// @version      1.6.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -2600,6 +2600,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
   let batchAllItems = [];
   let batchUnpushedCount = 0;
   let batchJumpCursorId = '';
+  let batchJumpHistory = [];
   let batchJumpTimer = null;
   const BATCH_POOL_MAX = 500;
   const BATCH_FETCH_PAGE_SLEEP = 550;
@@ -3548,7 +3549,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       batchListKey = key;
       batchKnownIds = new Set(filtered.map((item) => item.id));
       batchSelected = new Set(filtered.map((item) => item.id));
-      batchJumpCursorId = '';
     } else {
       const visible = new Set(filtered.map((item) => item.id));
       for (const id of Array.from(batchSelected)) if (!visible.has(id)) batchSelected.delete(id);
@@ -3609,7 +3609,20 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       return;
     }
     let anchorIndex = -1;
-    if (batchJumpCursorId) anchorIndex = all.findIndex((item) => item.id === batchJumpCursorId);
+    if (batchJumpCursorId) {
+      anchorIndex = all.findIndex((item) => item.id === batchJumpCursorId);
+    }
+    // 滚动后 X 可能卸载了上一条推文的 DOM，此时用最近跳转记录回溯仍留在列表里的位置，
+    // 避免退回「当前视口最近一条」导致反复停在同一条。
+    if (anchorIndex < 0 && batchJumpHistory.length) {
+      for (let i = batchJumpHistory.length - 1; i >= 0; i -= 1) {
+        const idx = all.findIndex((item) => item.id === batchJumpHistory[i]);
+        if (idx >= 0) {
+          anchorIndex = idx;
+          break;
+        }
+      }
+    }
     if (anchorIndex < 0) {
       const viewportId = getViewportTweetId();
       if (viewportId) anchorIndex = all.findIndex((item) => item.id === viewportId);
@@ -3627,6 +3640,9 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       return;
     }
     batchJumpCursorId = chosen.id;
+    batchJumpHistory.push(chosen.id);
+    if (batchJumpHistory.length > 50) batchJumpHistory.shift();
+    console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 未推送=${candidates.length}`);
     const article = findRenderedArticle(chosen.id)
       || (chosen.article && chosen.article.isConnected ? chosen.article : null);
     if (article) {

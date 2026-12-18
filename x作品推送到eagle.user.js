@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.7.1
+// @version      1.7.2
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -30,7 +30,8 @@
  *
  * 与小红书脚本的差异只在「数据提取」一节：
  *   - 小红书从 window.__INITIAL_STATE__ 读 noteData；
- *   - X 没有可靠的全局状态可读，改为拦截页面自己的 graphql 请求响应（TweetDetail / UserTweets /
+ *   - X 没有可靠的全局状态可读，改为拦截页面自己的 graphql 请求响应（TweetDetail / UserOriginalsTimeline /
+ *     UserTweets /
  *     HomeTimeline 等），从响应里递归收集 tweet 对象并按作品 id 缓存；图片另有 DOM 兜底
  *     （article[data-testid="tweet"] 里的 img[src*="pbs.twimg.com/media/"]），视频没有 DOM 直链
  *     （页面播放器是 blob:），只能依赖拦截到的缓存。
@@ -3301,20 +3302,33 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
   const loadBatchViaApi = async ({ scope, limit }) => {
     const profileHandle = getProfileHandleFromLocation();
     const preferred = profileHandle
-      ? ['UserTweets', 'UserTweetsAndReplies', 'UserMedia', 'UserPhotoTimeline', 'UserVideoTimeline']
+      ? [
+          'UserOriginalsTimeline', 'UserTweets', 'UserTweetsAndReplies', 'UserMedia',
+          'UserMediaTimeline', 'UserPhotoTimeline', 'UserVideoTimeline', 'UserRepliesTimeline', 'UserRepostsTimeline'
+        ]
       : ['HomeTimeline', 'HomeLatestTimeline', 'HomeTimelineRelease'];
-    let op = null;
-    for (const name of preferred) {
-      const entry = graphqlOps.get(name);
-      if (entry && entry.queryId && entry.pathname) {
-        op = entry;
-        break;
+    const pathHandleOf = (entry) => {
+      try {
+        const first = String(entry?.pagePath || '').split('/').filter(Boolean)[0] || '';
+        return decodeURIComponent(first).replace(/^@/, '').toLowerCase();
+      } catch (err) {
+        return '';
       }
-    }
+    };
+    const wantedHandle = String(profileHandle || '').toLowerCase();
+    const candidates = preferred
+      .map((name) => graphqlOps.get(name))
+      .filter((entry) => entry && entry.queryId && entry.pathname && entry.origin)
+      .sort((a, b) => (b.capturedAt || 0) - (a.capturedAt || 0));
+    const matched = wantedHandle
+      ? candidates.filter((entry) => !pathHandleOf(entry) || pathHandleOf(entry) === wantedHandle)
+      : candidates;
+    const op = (matched[0] || candidates[0]) || null;
     if (!op) {
+      const captured = [...graphqlOps.keys()].slice(0, 8).join(' / ') || '无';
       throw new Error(profileHandle
-        ? '尚未捕获到该主页的 UserTweets / UserMedia 请求（先刷新或滚动一下页面再试）'
-        : '尚未捕获到首页时间线请求（先刷新或滚动一下页面再试）');
+        ? `尚未捕获到该主页的时间线请求（如 UserOriginalsTimeline / UserTweets；已捕获：${captured}；先刷新或滚动一下页面再试）`
+        : `尚未捕获到首页时间线请求（已捕获：${captured}；先刷新或滚动一下页面再试）`);
     }
     let userId = '';
     if (profileHandle) {

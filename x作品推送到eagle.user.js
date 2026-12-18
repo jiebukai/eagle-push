@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.5.1
-// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、完整作者资料卡、目标文件夹与标签
+// @version      1.5.2
+// @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -1633,14 +1633,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-tab{flex:1 1 0;padding:6px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.05);color:rgba(255,255,255,0.7);font-size:12px;cursor:pointer;}
 .x-eagle-tab-on{background:rgba(29,155,240,0.2);border-color:rgba(29,155,240,0.65);color:#fff;}
 .x-eagle-tab:disabled{opacity:0.35;cursor:not-allowed;}
-.x-eagle-batch-author{display:flex;align-items:center;gap:10px;padding:10px;border:1px solid rgba(255,255,255,0.1);border-radius:12px;background:rgba(255,255,255,0.04);margin-bottom:10px;}
-.x-eagle-batch-avatar{width:42px;height:42px;border-radius:50%;object-fit:cover;flex:0 0 auto;background:rgba(255,255,255,0.1);}
-.x-eagle-batch-author-info{min-width:0;flex:1;}
-.x-eagle-batch-author-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-  .x-eagle-batch-author-sub{font-size:11px;color:rgba(255,255,255,0.55);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-  .x-eagle-batch-verified{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:50%;background:#1d9bf0;color:#fff;font-size:9px;font-weight:700;vertical-align:middle;}
-  .x-eagle-batch-bio{font-size:11px;line-height:1.45;color:rgba(255,255,255,0.72);margin-top:5px;white-space:pre-wrap;word-break:break-word;max-height:64px;overflow:hidden;}
-  .x-eagle-batch-details{font-size:10.5px;line-height:1.4;color:rgba(255,255,255,0.48);margin-top:4px;word-break:break-word;}
 .x-eagle-batch-controls{display:flex;flex-direction:column;gap:8px;margin-bottom:10px;}
 .x-eagle-batch-control{display:flex;align-items:center;gap:8px;font-size:12px;color:rgba(255,255,255,0.65);}
 .x-eagle-batch-select{flex:1;min-width:0;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;outline:none;}
@@ -3832,98 +3824,6 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     const items = refreshBatchItems();
     const totalImages = items.reduce((sum, item) => sum + item.images, 0);
     const totalVideos = items.reduce((sum, item) => sum + item.videos, 0);
-    const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
-    const first = items[0] || null;
-    const authors = new Set(items.map((item) => String(item.handle || '').toLowerCase()).filter(Boolean));
-    const singleAuthor = authors.size === 1 ? Array.from(authors)[0] : '';
-    const locationProfileHandle = getProfileHandleFromLocation();
-    const cardHandle = String(locationProfileHandle || singleAuthor || '').toLowerCase();
-    let cardProfile = null;
-    if (cardHandle) {
-      refreshProfileFromDom(cardHandle);
-      cardProfile = getUserProfile(cardHandle) || null;
-    }
-    if (cardHandle) {
-      const missing = !cardProfile
-        || !hasProfileValue(cardProfile.followers)
-        || !hasProfileValue(cardProfile.description);
-      if (missing) {
-        fetchProfileFromApi(cardHandle).then((fresh) => {
-          if (fresh && panelOpen && panelTab === 'batch') {
-            renderPanel();
-            applyCardPosition();
-          }
-        });
-      }
-    }
-
-    const authorBox = document.createElement('div');
-    authorBox.className = 'x-eagle-batch-author';
-    const avatar = document.createElement('img');
-    avatar.className = 'x-eagle-batch-avatar';
-    avatar.alt = '';
-    const avatarUrl = (cardProfile && cardProfile.avatar) || (first && first.avatar) || '';
-    if (avatarUrl) avatar.src = avatarUrl;
-    else avatar.style.display = 'none';
-    authorBox.appendChild(avatar);
-    const authorInfo = document.createElement('div');
-    authorInfo.className = 'x-eagle-batch-author-info';
-    const authorName = document.createElement('div');
-    authorName.className = 'x-eagle-batch-author-name';
-    authorName.textContent = (cardProfile && cardProfile.displayName)
-      || (first ? (tweetDisplayName(first.tweet) || first.handle) : '')
-      || cardHandle || '当前列表';
-    if (cardProfile && cardProfile.verified) {
-      const verified = document.createElement('span');
-      verified.className = 'x-eagle-batch-verified';
-      verified.textContent = '✓';
-      authorName.appendChild(document.createTextNode(' '));
-      authorName.appendChild(verified);
-    }
-    const authorSub = document.createElement('div');
-    authorSub.className = 'x-eagle-batch-author-sub';
-    if (cardProfile) {
-      const metrics = [];
-      if (hasProfileValue(cardProfile.tweets)) metrics.push(`${formatCount(cardProfile.tweets)} 推文`);
-      const following = formatCount(cardProfile.following);
-      if (following) metrics.push(`关注 ${following}`);
-      const followers = formatCount(cardProfile.followers);
-      if (followers) metrics.push(`粉丝 ${followers}`);
-      authorSub.textContent = `@${cardProfile.handle || cardHandle || first?.handle || '未知账号'}`
-        + (metrics.length ? ` · ${metrics.join(' · ')}` : '')
-        + ` · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
-    } else if (authors.size > 1) {
-      authorSub.textContent = `${authors.size} 位作者 · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
-    } else if (first || cardHandle) {
-      authorSub.textContent = `@${first?.handle || cardHandle || '未知账号'} · 列表 ${items.length} 条 · ${totalMedia} 个媒体`;
-    } else {
-      authorSub.textContent = '当前页没有读到含图片/视频的推文';
-    }
-    authorInfo.appendChild(authorName);
-    authorInfo.appendChild(authorSub);
-    if (cardProfile && cardProfile.description) {
-      const bio = document.createElement('div');
-      bio.className = 'x-eagle-batch-bio';
-      bio.textContent = String(cardProfile.description).trim();
-      authorInfo.appendChild(bio);
-    }
-    if (cardProfile) {
-      const details = [];
-      const joined = formatJoinedDate(cardProfile);
-      if (joined) details.push(joined);
-      if (cardProfile.location) details.push(String(cardProfile.location).trim());
-      if (cardProfile.website) details.push(String(cardProfile.website).trim());
-      const detailText = details.filter(Boolean).join(' · ');
-      if (detailText) {
-        const detailsEl = document.createElement('div');
-        detailsEl.className = 'x-eagle-batch-details';
-        detailsEl.textContent = detailText;
-        authorInfo.appendChild(detailsEl);
-      }
-    }
-    authorBox.appendChild(authorInfo);
-    cardEl.appendChild(authorBox);
-
     const controls = document.createElement('div');
     controls.className = 'x-eagle-batch-controls';
     const addSelectField = (labelText, options, value, disabled, onChange) => {

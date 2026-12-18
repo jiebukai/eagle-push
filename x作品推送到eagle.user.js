@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.5.2
+// @version      1.6.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1640,7 +1640,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-batch-filters{display:flex;flex-wrap:wrap;gap:8px 12px;margin-bottom:10px;}
 .x-eagle-batch-filter{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:rgba(255,255,255,0.78);cursor:pointer;}
 .x-eagle-batch-filter input{accent-color:#1d9bf0;}
-.x-eagle-batch-stats{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;color:rgba(255,255,255,0.58);margin:0 0 8px;}
+.x-eagle-batch-stats{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 8px;font-size:11.5px;color:rgba(255,255,255,0.58);margin:0 0 8px;}
 .x-eagle-batch-stats strong{color:#fff;font-weight:600;}
 .x-eagle-batch-all{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;font-size:11px;color:rgba(255,255,255,0.65);cursor:pointer;}
 .x-eagle-batch-all input{accent-color:#1d9bf0;}
@@ -1658,6 +1658,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-batch-row-btn{flex:0 0 auto;padding:5px 8px;border-radius:14px;border:1px solid rgba(29,155,240,0.5);background:rgba(29,155,240,0.12);color:#9fd7ff;font-size:11px;cursor:pointer;white-space:nowrap;}
 .x-eagle-batch-row-btn:hover{background:rgba(29,155,240,0.24);color:#fff;}
 .x-eagle-batch-row-btn:disabled{opacity:0.45;cursor:not-allowed;}
+@keyframes x-eagle-jump-pulse{0%{box-shadow:0 0 0 0 rgba(29,155,240,0.65);}100%{box-shadow:0 0 0 14px rgba(29,155,240,0);}}
+article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset:2px;border-radius:12px;animation:x-eagle-jump-pulse 1.2s ease-out 2;}
   .x-eagle-batch-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px;}
   .x-eagle-batch-footer .x-eagle-primary{flex:1 1 auto;}
   .x-eagle-batch-stop{flex:0 0 auto;min-width:auto;}
@@ -2587,6 +2589,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   let batchStopBtnEl = null;
   let batchRefreshBtnEl = null;
   let batchPauseBtnEl = null;
+  let batchJumpBtnEl = null;
   let batchScope = 'current';
   let batchFetchMode = 'scroll';
   const batchPool = new Map();
@@ -2594,6 +2597,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
   let batchPaused = false;
   let batchPauseSupported = false;
   let batchLoadHref = '';
+  let batchAllItems = [];
+  let batchUnpushedCount = 0;
+  let batchJumpCursorId = '';
+  let batchJumpTimer = null;
   const BATCH_POOL_MAX = 500;
   const BATCH_FETCH_PAGE_SLEEP = 550;
   const batchFilter = {
@@ -3525,6 +3532,10 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
         .map((item) => enrichPoolItem(item))
         .map((item) => syncItemProgress(item));
     }
+    batchAllItems = all;
+    batchUnpushedCount = all.reduce((count, item) => (
+      getMediaProgress(item.tweet, item.id).all ? count : count + 1
+    ), 0);
     const filtered = applyBatchFilters(all);
     const key = [
       location.href,
@@ -3537,6 +3548,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       batchListKey = key;
       batchKnownIds = new Set(filtered.map((item) => item.id));
       batchSelected = new Set(filtered.map((item) => item.id));
+      batchJumpCursorId = '';
     } else {
       const visible = new Set(filtered.map((item) => item.id));
       for (const id of Array.from(batchSelected)) if (!visible.has(id)) batchSelected.delete(id);
@@ -3550,6 +3562,97 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     }
     batchItems = filtered;
     return filtered;
+  };
+
+  const getViewportTweetId = () => {
+    const mid = window.innerHeight / 2;
+    let bestId = '';
+    let bestDistance = Infinity;
+    collectTweetArticles().forEach((article) => {
+      const rect = article.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (rect.bottom < 0 || rect.top > window.innerHeight) return;
+      const distance = Math.abs((rect.top + rect.bottom) / 2 - mid);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestId = readStatusLink(article).id || '';
+      }
+    });
+    return bestId;
+  };
+
+  const findRenderedArticle = (id) => {
+    const targetId = String(id || '');
+    if (!targetId) return null;
+    const articles = collectTweetArticles();
+    for (const article of articles) {
+      if (readStatusLink(article).id === targetId) return article;
+    }
+    return null;
+  };
+
+  const jumpToNextUnpushed = () => {
+    if (batchBusy || batchLoading) {
+      showToast('正在处理中，请稍候', 2000);
+      return;
+    }
+    if (!getProfileHandleFromLocation()) {
+      showToast('请先打开某个作者的主页（/作者名）再使用「跳转到未推送」', 3500);
+      return;
+    }
+    refreshBatchItems();
+    updateBatchFooter();
+    const all = batchAllItems || [];
+    const candidates = all.filter((item) => !getMediaProgress(item.tweet, item.id).all);
+    if (candidates.length === 0) {
+      showToast('当前列表没有未推送的推文', 2500);
+      return;
+    }
+    let anchorIndex = -1;
+    if (batchJumpCursorId) anchorIndex = all.findIndex((item) => item.id === batchJumpCursorId);
+    if (anchorIndex < 0) {
+      const viewportId = getViewportTweetId();
+      if (viewportId) anchorIndex = all.findIndex((item) => item.id === viewportId);
+    }
+    let chosen = null;
+    for (let step = 1; step <= all.length; step += 1) {
+      const item = all[(anchorIndex + step + all.length) % all.length];
+      if (!item) continue;
+      if (getMediaProgress(item.tweet, item.id).all) continue;
+      chosen = item;
+      break;
+    }
+    if (!chosen) {
+      showToast('当前列表没有未推送的推文', 2500);
+      return;
+    }
+    batchJumpCursorId = chosen.id;
+    const article = findRenderedArticle(chosen.id)
+      || (chosen.article && chosen.article.isConnected ? chosen.article : null);
+    if (article) {
+      try {
+        article.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch (err) {
+        article.scrollIntoView();
+      }
+      article.classList.remove('x-eagle-jump-focus');
+      // 重新触发高亮动画
+      void article.offsetWidth;
+      article.classList.add('x-eagle-jump-focus');
+      clearTimeout(batchJumpTimer);
+      batchJumpTimer = setTimeout(() => {
+        try { article.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
+      }, 3200);
+      showToast(`已定位到下一条未推送推文（共 ${candidates.length} 条未推送）`, 2200);
+      return;
+    }
+    const url = buildWebsite(chosen.tweet);
+    if (url && /^https?:\/\//i.test(url)) {
+      showToast('该推文未在当前页面渲染，已打开它的详情页', 3000);
+      window.open(url, '_blank', 'noopener');
+    } else {
+      showToast('没找到这条推文在页面上的位置，请滚动页面后重试', 3000);
+    }
   };
 
   const updateBatchFooter = () => {
@@ -3578,6 +3681,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
       batchPauseBtnEl.disabled = !showPause || batchStopRequested;
     }
     if (batchRefreshBtnEl) batchRefreshBtnEl.disabled = batchBusy;
+    if (batchJumpBtnEl) {
+      batchJumpBtnEl.disabled = batchBusy || batchLoading || batchUnpushedCount === 0;
+      batchJumpBtnEl.title = batchUnpushedCount > 0
+        ? `在作者主页定位到下一条未推送的推文（当前 ${batchUnpushedCount} 条未推送）`
+        : '当前列表没有未推送的推文';
+    }
     if (cardEl) {
       cardEl.querySelectorAll('.x-eagle-batch-row-btn').forEach((btn) => { btn.disabled = batchBusy; });
       cardEl.querySelectorAll('.x-eagle-batch-check').forEach((el) => { el.disabled = batchBusy; });
@@ -3821,6 +3930,7 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     batchStopBtnEl = null;
     batchRefreshBtnEl = null;
     batchPauseBtnEl = null;
+    batchJumpBtnEl = null;
     const items = refreshBatchItems();
     const totalImages = items.reduce((sum, item) => sum + item.images, 0);
     const totalVideos = items.reduce((sum, item) => sum + item.videos, 0);
@@ -3950,6 +4060,12 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
     });
     batchRefreshBtnEl = refreshBtn;
     stats.appendChild(refreshBtn);
+    const jumpBtn = makeButton('跳转到未推送', 'x-eagle-batch-row-btn', () => {
+      jumpToNextUnpushed();
+    });
+    jumpBtn.title = '在作者主页滚动定位到下一条未推送的推文';
+    batchJumpBtnEl = jumpBtn;
+    stats.appendChild(jumpBtn);
     cardEl.appendChild(stats);
 
     const list = document.createElement('div');

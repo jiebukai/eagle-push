@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.5.0
+// @version      1.5.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、完整作者资料卡、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -753,9 +753,39 @@
     return display || handle;
   };
 
-  const tweetTitle = (tweet) => String(tweet?.fullText || '').split('\n')[0].trim();
+  const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-  const tweetDesc = (tweet) => String(tweet?.fullText || '').trim();
+  /**
+   * X 的 full_text 会在正文末尾附上带图/带视频的 t.co 短链（同一媒体组共用一条）。
+   * 这条链接不属于作品文案，推 Eagle 时不能留在文件名或描述里；只剔除媒体实体
+   * entities.media[].url 对应的链接，正文里用户自己写的其它链接保持不动。
+   */
+  const tweetPlainText = (tweet) => {
+    let text = String(tweet?.fullText || '');
+    const media = Array.isArray(tweet?.media) ? tweet.media : [];
+    const mediaLinks = new Set();
+    media.forEach((m) => {
+      const link = String(m?.url || '').trim();
+      if (/^https?:\/\/t\.co\/[A-Za-z0-9]+$/i.test(link)) mediaLinks.add(link);
+    });
+    mediaLinks.forEach((link) => {
+      text = text.replace(new RegExp(`${escapeRegExp(link)}(?=\\s|$|[.,!?;)\\]])`, 'gi'), '');
+    });
+    // 媒体实体缺 url 时兜底：带媒体作品末尾的 t.co 链接是媒体链接。
+    if (media.length > 0 && mediaLinks.size === 0) {
+      text = text.replace(/\s*https?:\/\/t\.co\/[A-Za-z0-9]+\s*$/i, '');
+    }
+    return text
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  };
+
+  const tweetTitle = (tweet) => tweetPlainText(tweet).split('\n')[0].trim();
+
+  const tweetDesc = (tweet) => tweetPlainText(tweet);
 
   const tweetHashtags = (tweet) => (Array.isArray(tweet?.hashtags) ? tweet.hashtags : []);
 

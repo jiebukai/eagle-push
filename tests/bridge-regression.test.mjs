@@ -1,0 +1,713 @@
+/**
+ * 下载桥回归测试：在 Node 内置 vm + 本地 HTTP 假服务器中加载真实油猴脚本。
+ * 不依赖浏览器扩展、Eagle 或第三方 npm 包，运行：
+ *   node --test tests/bridge-regression.test.mjs
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const SCRIPT_PATH = join(ROOT, 'x作品推送到eagle.user.js');
+const SCRIPT = readFileSync(SCRIPT_PATH, 'utf8');
+
+/** 本地 HTTP 假插件：校验 Bearer，记录真实收到的请求，由各测试提供路由行为。 */
+async function startFakeBridge(options = {}) {
+  const token = options.token || 'bridge-test-token';
+  const requests = [];
+  let submitHandler = options.submit || (() => ({ status: 202, body: { ok: true, task: { id: 'job-1', status: 'queued' } } }));
+  let pollHandler = options.poll || (() => ({ status: 200, body: { ok: true, task: { id: 'job-1', status: 'done', itemId: 'item-1' } } }));
+  let cancelHandler = options.cancel || (() => ({ status: 200, body: { ok: true, task: { status: 'canceled' } } }));
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let body = null;
+    if (raw) {
+      try { body = JSON.parse(raw); } catch (err) { body = { __invalidJson: raw }; }
+    }
+    const record = { method: req.method, path: req.url, headers: req.headers, body, raw };
+    requests.push(record);
+    let result;
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      result = { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: '无效的下载桥令牌' } } };
+    } else if (req.method === 'POST' && req.url === '/tasks') {
+      result = await submitHandler(body, record);
+    } else if (req.method === 'GET' && /^\/tasks\/[^/]+$/.test(req.url)) {
+      const id = decodeURIComponent(req.url.slice('/tasks/'.length));
+      result = await pollHandler(id, record);
+    } else if (req.method === 'POST' && /^\/tasks\/[^/]+\/cancel$/.test(req.url)) {
+      const id = decodeURIComponent(req.url.slice('/tasks/'.length, -'/cancel'.length));
+      result = await cancelHandler(id, record);
+    } else {
+      result = { status: 404, body: { ok: false, error: { code: 'NOT_FOUND', message: 'no route' } } };
+    }
+    res.writeHead(result.status, { 'Content-Type': 'application/json' });
+    res.end(result.raw !== undefined ? result.raw : JSON.stringify(result.body));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    setSubmit(fn) { submitHandler = fn; },
+    setPoll(fn) { pollHandler = fn; },
+    setCancel(fn) { cancelHandler = fn; },
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+/** 把 GM_xmlhttpRequest 转到 Node 内置 fetch；保留错误/超时回调与 abort 接口。 */
+function xmlHttpRequestViaFetch(details) {
+  const controller = new AbortController();
+  let finished = false;
+  let timer = null;
+  const finish = (fn, value) => {
+    if (finished) return;
+    finished = true;
+    if (timer) clearTimeout(timer);
+    fn(value);
+  };
+  if (details.timeout > 0) {
+    timer = setTimeout(() => {
+      controller.abort();
+      finish(details.ontimeout || (() => {}));
+    }, details.timeout);
+  }
+  fetch(details.url, {
+    method: details.method || 'GET',
+    headers: details.headers || {},
+    body: details.data,
+    signal: controller.signal
+  }).then(async (response) => {
+    const responseText = await response.text();
+    finish(details.onload || (() => {}), { status: response.status, responseText, responseHeaders: '' });
+  }).catch((err) => {
+    if (err && err.name === 'AbortError' && timer) return;
+    finish(details.onerror || (() => {}), err);
+  });
+  return { abort: () => controller.abort() };
+}
+
+/** 加载真实脚本，只 stub 油猴与浏览器加载期依赖；通过显式测试开关读取闭包内入口。 */
+function loadUserscript(seed = {}, hooks = {}) {
+  let configKey = null;
+  const kv = new Map();
+  const logs = [];
+  const clock = { offset: 0 };
+  class FakeDate extends Date {
+    static now() { return Date.now() + clock.offset; }
+  }
+  const capture = (level) => (...args) => {
+    logs.push({ level, text: args.map((v) => {
+      if (v instanceof Error) return `${v.name}: ${v.message}`;
+      try { return typeof v === 'string' ? v : JSON.stringify(v); } catch (err) { return String(v); }
+    }).join(' ') });
+  };
+  const fakeConsole = { log: capture('log'), info: capture('info'), warn: capture('warn'), error: capture('error'), debug: capture('debug') };
+  const location = { href: 'https://x.com/alice/status/1234567890', hostname: 'x.com', pathname: '/alice/status/1234567890' };
+  const pageWindow = {
+    location,
+    navigator: { userAgent: 'BridgeRegressionTest/1.0' },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    // fetch / XMLHttpRequest 故意留空：安装网络 hook 时应直接跳过，不影响脚本主体。
+    console: fakeConsole
+  };
+  const document = {
+    readyState: 'loading',
+    body: null,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getElementById() { return null; }
+  };
+  const context = {
+    window: pageWindow,
+    self: pageWindow,
+    unsafeWindow: pageWindow,
+    document,
+    location,
+    navigator: pageWindow.navigator,
+    console: fakeConsole,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date: FakeDate,
+    GM_getValue(key, fallback) {
+      if (!configKey) configKey = key;
+      if (key === configKey) return JSON.parse(JSON.stringify(seed));
+      return kv.has(key) ? kv.get(key) : fallback;
+    },
+    GM_setValue(key, value) { kv.set(key, value); },
+    GM_xmlhttpRequest: hooks.xhr || xmlHttpRequestViaFetch,
+    GM_registerMenuCommand() {},
+    __X_EAGLE_BRIDGE_TEST__: true
+  };
+  vm.createContext(context);
+  new vm.Script(SCRIPT, { filename: 'x作品推送到eagle.user.js' }).runInContext(context);
+  assert.ok(context.__xEagleBridgeTest, '脚本应提供显式测试入口');
+  // 轮询间隔缩短到 5ms，仅测试进程内生效；正式默认仍为 1000ms。
+  context.__xEagleBridgeTest.bridge.pollIntervalMs = 5;
+  return { sb: context, api: context.__xEagleBridgeTest, kv, logs, clock, configKey };
+}
+
+function photo(name) {
+  return { type: 'photo', media_url_https: `https://pbs.twimg.com/media/${name}.jpg?name=large` };
+}
+
+function makeTweet(options = {}) {
+  const id = options.id || '1234567890';
+  return {
+    id,
+    screenName: 'alice',
+    displayName: 'Alice',
+    fullText: options.text || 'bridge test work #eagle',
+    hashtags: ['eagle'],
+    media: options.media || [photo('bridgeAAA')]
+  };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('配置迁移与默认值：缺省/旧配置默认直推，超时钳制且不写入额外字段', () => {
+  const old = loadUserscript({ eagleURL: 'http://127.0.0.1:41595', eagleToken: 'legacy-direct-token', folderId: 'folder-direct' });
+  assert.equal(old.api.config.downloadBridge, false);
+  assert.equal(old.api.config.bridgeURL, 'http://127.0.0.1:47831');
+  assert.equal(old.api.config.bridgeToken, '');
+  assert.equal(old.api.config.bridgeTimeoutSeconds, 300);
+  assert.equal(old.api.DEFAULT_CONFIG.downloadBridge, false);
+  assert.equal(old.api.eagle.baseURL, 'http://127.0.0.1:41595');
+  assert.equal(old.api.eagle.requestTimeoutMs, undefined);
+  assert.equal(old.api.normalizeBridgeTimeoutSeconds(1), 10);
+  assert.equal(old.api.normalizeBridgeTimeoutSeconds(99999), 3600);
+  assert.equal(old.api.normalizeBridgeTimeoutSeconds('abc'), 300);
+  assert.equal(old.api.normalizeBridgeTimeoutSeconds(30.6), 31);
+  const weird = loadUserscript({ downloadBridge: 'true', bridgeTimeoutSeconds: null, bridgeURL: '   ', bridgeToken: 123 });
+  assert.equal(weird.api.config.downloadBridge, false, '只有严格 true 才能开启');
+  assert.equal(weird.api.config.bridgeURL, 'http://127.0.0.1:47831');
+  assert.equal(weird.api.config.bridgeToken, '');
+  assert.equal(weird.api.config.bridgeTimeoutSeconds, 300);
+});
+
+test('默认直推逐项保留：载荷、确认入库和返回值不变，不触碰桥', async () => {
+  const env = loadUserscript({
+    eagleURL: 'http://127.0.0.1:41595',
+    eagleToken: 'direct-token',
+    folderId: 'folder-direct',
+    skipExisting: false,
+    tags: ['tagA']
+  });
+  const { api, sb } = env;
+  const calls = { bridge: 0, add: [], wait: [], normalized: [] };
+  const originals = { add: api.eagle.addFromURL, wait: api.eagle.waitUntilAllIndexed, xhr: sb.GM_xmlhttpRequest };
+  api.eagle.addFromURL = async (payload) => { calls.add.push(payload); };
+  api.eagle.waitUntilAllIndexed = async (pending) => { calls.wait.push(pending.map((t) => t.index)); return true; };
+  // 当前脚本模块在加载时已捕获 GM_xmlhttpRequest；若误入桥会真正尝试请求并失败，故用闭包外标记加报错确认。
+  sb.GM_xmlhttpRequest = (...args) => { calls.bridge += 1; throw new Error('直推不应调用桥'); };
+  const tweet = makeTweet();
+  const websiteKey = api.eagle.normalizeUrl(`https://x.com/alice/status/${tweet.id}`);
+  api.eagle.lookupCache.set(websiteKey, [{ name: 'old' }]);
+  const progress = [];
+  const result = await api.pushTweet(tweet, { confirm: true, silent: true, batchKey: 'direct-check', onProgress: (p) => progress.push(p) });
+  assert.equal(result.ok, true);
+  assert.equal(result.saved, 1);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(result.stopped, false);
+  assert.equal(result.processed, 1);
+  assert.equal(result.total, 1);
+  assert.equal(Object.hasOwn(result, 'bridge'), false);
+  assert.equal(calls.add.length, 1);
+  assert.deepEqual(Object.keys(calls.add[0]), ['url', 'name', 'website', 'tags', 'folders', 'annotation', 'headers']);
+  assert.equal(calls.add[0].url, 'https://pbs.twimg.com/media/bridgeAAA?format=jpg&name=orig');
+  assert.deepEqual(Array.from(calls.add[0].folders), ['folder-direct']);
+  assert.deepEqual(Array.from(calls.add[0].tags), ['tagA']);
+  assert.equal(calls.add[0].headers.Referer, 'https://x.com/');
+  assert.equal(calls.add[0].headers['User-Agent'], 'BridgeRegressionTest/1.0');
+  assert.equal(calls.wait.length, 1, '原直推后台确认仍必须调用');
+  assert.deepEqual(Array.from(calls.wait[0]), [0]);
+  assert.equal(progress.length, 1);
+  assert.deepEqual({ ...progress[0] }, { done: 1, total: 1, saved: 1, skipped: 0, failed: 0, stopped: false });
+  assert.equal(api.eagle.lookupCache.has(websiteKey), false, '直推后清查重缓存语义保留');
+  assert.equal(calls.bridge, 0);
+  assert.equal(api.config.eagleToken, 'direct-token');
+  assert.equal(api.eagle.baseURL, 'http://127.0.0.1:41595');
+  // 还原外部 stub 不是必须（VM 隔离），这里仅确认原对象存在并可恢复。
+  api.eagle.addFromURL = originals.add;
+  api.eagle.waitUntilAllIndexed = originals.wait;
+  sb.GM_xmlhttpRequest = originals.xhr;
+  await sleep(0);
+});
+
+test('桥成功路径：Bearer 鉴权、完整载荷、状态轮询到 done 才计入库、不调用原直推', async () => {
+  let seqNo = 0;
+  const sequences = new Map();
+  const bridge = await startFakeBridge({
+    submit(body) {
+      seqNo += 1;
+      const id = `job-${seqNo}`;
+      sequences.set(id, [
+        { id, status: 'downloading', progress: 0.25, bytes: 25, totalBytes: 100, speedBps: 1024 },
+        { id, status: 'importing', progress: 0.75, bytes: 75, totalBytes: 100 },
+        { id, status: 'done', progress: 1, itemId: `item-${seqNo}` }
+      ]);
+      return { status: 202, body: { ok: true, task: { id, status: 'queued', progress: 0 } } };
+    },
+    poll(id) {
+      const list = sequences.get(id);
+      assert.ok(list && list.length > 0, `任务 ${id} 应至少被轮询一次`);
+      const task = list.length === 1 ? list[0] : list.shift();
+      return { status: 200, body: { ok: true, task } };
+    }
+  });
+  try {
+    const env = loadUserscript({
+      downloadBridge: true,
+      bridgeURL: `${bridge.url}/`,
+      bridgeToken: 'bridge-test-token',
+      bridgeTimeoutSeconds: 30,
+      eagleURL: 'http://127.0.0.1:41595',
+      eagleToken: 'direct-token-must-stay',
+      folderId: 'folder-selected-id',
+      tags: ['one', 'two'],
+      skipExisting: false
+    });
+    const { api } = env;
+    let directCalled = 0;
+    api.eagle.addFromURL = async () => { directCalled += 1; throw new Error('桥模式不应调用原直推'); };
+    api.eagle.waitUntilAllIndexed = async () => { directCalled += 1; return true; };
+    api.eagle.findExisting = async () => { directCalled += 1; throw new Error('skipExisting=false 不应查重'); };
+    const tweet = makeTweet({ id: '987654321', media: [photo('bridgeAAA'), photo('bridgeBBB')] });
+    const progress = [];
+    const result = await api.pushTweet(tweet, { silent: true, confirm: true, onProgress: (p) => progress.push(p) });
+    assert.equal(result.bridge, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.saved, 2);
+    assert.equal(result.skipped, 0);
+    assert.equal(result.failed, 0);
+    assert.equal(result.unconfirmed, 0);
+    assert.equal(result.processed, 2);
+    assert.equal(result.total, 2);
+    assert.equal(result.stopped, false);
+    assert.equal(result.committed.length, 2);
+    assert.equal(result.doneTasks.length, 2);
+    assert.equal(directCalled, 0, '不得调用原直推/原查重/后台二次确认');
+    assert.equal(api.config.eagleToken, 'direct-token-must-stay');
+    assert.equal(api.config.eagleURL, 'http://127.0.0.1:41595');
+    assert.equal(api.eagle.baseURL, 'http://127.0.0.1:41595');
+    assert.equal(api.eagle.lookupCache.size, 0);
+
+    const submitted = bridge.requests.filter((r) => r.method === 'POST' && r.path === '/tasks');
+    assert.equal(submitted.length, 2);
+    const submittedUrls = submitted.map((req) => req.body.url).sort();
+    assert.deepEqual(submittedUrls, [
+      'https://pbs.twimg.com/media/bridgeAAA?format=jpg&name=orig',
+      'https://pbs.twimg.com/media/bridgeBBB?format=jpg&name=orig'
+    ]);
+    for (const req of submitted) {
+      assert.equal(req.headers.authorization, 'Bearer bridge-test-token');
+      assert.equal(req.headers['content-type'], 'application/json');
+      assert.match(req.body.url, /^https:\/\/pbs\.twimg\.com\/media\/bridge(AAA|BBB)\?format=jpg&name=orig$/);
+      assert.deepEqual(Object.keys(req.body).sort(), ['annotation', 'folders', 'headers', 'name', 'tags', 'url', 'website']);
+      assert.equal(req.body.website, 'https://x.com/alice/status/987654321');
+      assert.deepEqual(req.body.folders, ['folder-selected-id'], 'folders 必须是 Eagle 文件夹 ID 字符串数组');
+      assert.ok(req.body.folders.every((id) => typeof id === 'string'));
+      assert.deepEqual(req.body.tags, ['one', 'two']);
+      assert.equal(req.body.headers.Referer, 'https://x.com/');
+      assert.equal(req.body.headers['User-Agent'], 'BridgeRegressionTest/1.0');
+      assert.match(req.body.annotation, /bridge test work|Alice|alice|987654321/);
+      assert.equal(Object.hasOwn(req.body, 'bookmarkURL'), false);
+      assert.equal(Object.hasOwn(req.body, 'folderIds'), false);
+      assert.equal(typeof req.body.name, 'string');
+      assert.ok(req.body.name.length > 0);
+    }
+    assert.equal(new Set(submitted.map((r) => r.body.url)).size, 2);
+    const gets = bridge.requests.filter((r) => r.method === 'GET');
+    assert.ok(gets.length >= 6);
+    assert.ok(bridge.requests.every((r) => r.headers.authorization === 'Bearer bridge-test-token'));
+    assert.ok(gets.every((r) => /^\/tasks\/job-\d+$/.test(r.path)));
+    assert.equal(bridge.requests.some((r) => r.path.endsWith('/cancel')), false);
+
+    const bridgeProgress = progress.filter((p) => p.bridge);
+    assert.ok(bridgeProgress.length > 0);
+    for (const p of bridgeProgress) {
+      assert.deepEqual(Object.keys(p).sort(), ['bridge', 'done', 'failed', 'saved', 'skipped', 'stopped', 'total']);
+      assert.equal(typeof p.bridge.taskId, 'string');
+      assert.ok(['queued', 'downloading', 'importing', 'done'].includes(p.bridge.status));
+    }
+    const downloading = bridgeProgress.find((p) => p.bridge.status === 'downloading');
+    assert.equal(downloading.bridge.progress, 0.25);
+    assert.equal(downloading.bridge.bytes, 25);
+    assert.equal(downloading.bridge.totalBytes, 100);
+    assert.equal(downloading.bridge.speedBps, 1024);
+    assert.ok(api.formatBridgeTaskProgress(downloading.bridge).includes('下载中'));
+    assert.ok(bridgeProgress.some((p) => p.bridge.status === 'importing'));
+    assert.ok(bridgeProgress.some((p) => p.bridge.status === 'done' && p.bridge.progress === 1));
+    // 第一条 done 后才 saved=1，第二条未完成时存在 done=1/saved=1 的事件。
+    assert.ok(bridgeProgress.some((p) => p.bridge.status === 'done' && p.done === 1 && p.saved === 1));
+    assert.equal(bridgeProgress.some((p) => p.bridge.taskId === 'job-1' && p.bridge.status !== 'done' && p.saved > 0), false, '第一个任务未 done 前绝不能提前计入 saved');
+    assert.ok(bridgeProgress.some((p) => p.bridge.taskId === 'job-2' && p.bridge.status === 'done' && p.saved === 2), '第二个任务 done 后才计入 2');
+    assert.equal(bridgeProgress.some((p) => p.bridge.taskId === 'job-2' && p.bridge.status !== 'done' && p.saved > 1), false, '第二个任务未 done 前不能多计 saved');
+    // 已写入已推送记录：再次推送可由查询记录得出进度（不调用插件即可见）。
+    const mediaKey = [...env.kv.keys()].find((key) => key !== env.configKey);
+    assert.ok(mediaKey, 'recordPushedTasks 应落盘媒体级已推送记录');
+    assert.deepEqual(Object.keys(env.kv.get(mediaKey)).sort(), ['987654321']);
+
+    const combinedLogs = env.logs.map((line) => line.text).join('\n');
+    assert.equal(combinedLogs.includes('bridge-test-token'), false, '日志不得泄露桥令牌');
+    assert.equal(combinedLogs.includes('direct-token-must-stay'), false, '日志不得泄露直推令牌');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥地址/令牌异常：401、缺失令牌、不可达都明确失败且不误报入库', async () => {
+  const bridge = await startFakeBridge();
+  try {
+    // 401：Bearer 错令牌，不能继续轮询。
+    const env401 = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'wrong-token', skipExisting: false });
+    let waitCalls = 0;
+    env401.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
+    const bad = await env401.api.pushTweet(makeTweet(), { silent: true });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.saved, 0);
+    assert.equal(bad.failed, 1);
+    assert.equal(bad.committed.length, 0);
+    assert.match(bad.firstError, /下载桥令牌错误或缺失/);
+    assert.match(bad.firstError, /HTTP 401/);
+    assert.match(bad.firstError, /UNAUTHORIZED/);
+    assert.equal(bridge.requests.filter((r) => r.path === '/tasks').length, 1);
+    assert.equal(bridge.requests.some((r) => r.method === 'GET'), false);
+    assert.equal(waitCalls, 0);
+    assert.equal(env401.logs.map((line) => line.text).join('\n').includes('wrong-token'), false);
+
+    // 缺少令牌在本地直接拒绝，不发出请求。
+    const before = bridge.requests.length;
+    const envMissing = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: '', skipExisting: false });
+    const missing = await envMissing.api.pushTweet(makeTweet(), { silent: true });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.failed, 1);
+    assert.match(missing.firstError, /尚未填写下载桥令牌/);
+    assert.equal(bridge.requests.length, before, '缺令牌时不应发网络请求');
+
+    // 不可达：使用已关闭端口，提示 Eagle/插件/桥地址。
+    await bridge.close();
+    const envDown = loadUserscript({ downloadBridge: true, bridgeURL: 'http://127.0.0.1:1', bridgeToken: 'bridge-test-token', skipExisting: false });
+    const down = await envDown.api.pushTweet(makeTweet(), { silent: true });
+    assert.equal(down.ok, false);
+    assert.equal(down.failed, 1);
+    assert.equal(down.saved, 0);
+    assert.match(down.firstError, /无法连接下载桥/);
+    assert.match(down.firstError, /Eagle 已启动|下载桥插件/);
+    assert.equal(down.errors.length, 1);
+  } finally {
+    // 上面已关闭；重复 close 对 node:http Server 是安全的（回调 Unknown 时仍 resolve）。
+    await bridge.close();
+  }
+});
+
+test('部分成功与 failed 轮询：只有 done 的媒体入库，failed 必须带 code/message 与任务 ID', async () => {
+  let seqNo = 0;
+  const polls = new Map();
+  const bridge = await startFakeBridge({
+    submit() {
+      seqNo += 1;
+      const id = `partial-${seqNo}`;
+      polls.set(id, 0);
+      return { status: 202, body: { ok: true, task: { id, status: 'queued' } } };
+    },
+    poll(id) {
+      polls.set(id, polls.get(id) + 1);
+      if (id === 'partial-1') {
+        return polls.get(id) === 1
+          ? { status: 200, body: { ok: true, task: { id, status: 'downloading', progress: 0.5 } } }
+          : { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: 'eagle-item-1' } } };
+      }
+      return polls.get(id) === 1
+        ? { status: 200, body: { ok: true, task: { id, status: 'importing', progress: 0.9 } } }
+        : { status: 200, body: { ok: true, task: { id, status: 'failed', progress: 0.9, error: { code: 'DOWNLOAD_FAILED', message: '素材服务器 403' } } } };
+    }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', folderId: 'fid', skipExisting: false });
+    let waitCalls = 0;
+    env.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
+    const progress = [];
+    const tweet = makeTweet({ id: '222222222', media: [photo('bridgeAAA'), photo('bridgeBBB')] });
+    const result = await env.api.pushTweet(tweet, { silent: true, onProgress: (p) => progress.push(p) });
+    assert.equal(result.bridge, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 1);
+    assert.equal(result.failed, 1);
+    assert.equal(result.processed, 2);
+    assert.equal(result.committed.length, 1);
+    assert.equal(result.committed[0].index, 0);
+    assert.equal(result.doneTasks.length, 1);
+    assert.match(result.firstError, /DOWNLOAD_FAILED/);
+    assert.match(result.firstError, /素材服务器 403/);
+    assert.match(result.firstError, /partial-2/);
+    assert.equal(waitCalls, 0, '桥成功/失败都不应调用原直推后台确认');
+    const failedEvent = progress.filter((p) => p.bridge && p.bridge.status === 'failed').at(-1);
+    assert.ok(failedEvent, '失败状态应进入进度回调');
+    assert.equal(failedEvent.skipped, 0);
+    assert.equal(failedEvent.done, 2);
+    assert.equal(failedEvent.saved, 1);
+    assert.equal(failedEvent.failed, 1);
+    const mediaKey = [...env.kv.keys()].find((key) => key !== env.configKey);
+    assert.deepEqual(Array.from(env.kv.get(mediaKey)['222222222']), [0], '仅成功入库的那一个媒体写入已推记录');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('取消终态计入失败；停止时只在 queued/downloading 发起取消，importing 不误报取消', async () => {
+  // 1) 在 queued/downloading 阶段用户点停止：发 cancel；插件返回 canceled 后不能计成功。
+  const requests = [];
+  const bridgeA = await startFakeBridge({
+    submit() { return { status: 202, body: { ok: true, task: { id: 'stop-me', status: 'queued' } } }; },
+    poll() { return { status: 200, body: { ok: true, task: { id: 'stop-me', status: 'downloading', progress: 0.1 } } }; },
+    cancel(id) { return { status: 200, body: { ok: true, task: { id, status: 'canceled' } } }; }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridgeA.url, bridgeToken: 'bridge-test-token', skipExisting: false });
+    let stop = false;
+    const progress = [];
+    const result = await env.api.pushTweet(makeTweet({ id: '333333333' }), {
+      silent: true,
+      shouldStop: () => stop,
+      onProgress: (p) => { progress.push(p); stop = true; }
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.stopped, true);
+    assert.equal(result.saved, 0);
+    assert.equal(result.failed, 1);
+    assert.match(result.firstError, /取消/);
+    const cancels = bridgeA.requests.filter((r) => r.method === 'POST' && r.path === '/tasks/stop-me/cancel');
+    assert.equal(cancels.length, 1, '队列/下载中停止应尽力调用取消接口一次');
+    assert.equal(cancels[0].headers.authorization, 'Bearer bridge-test-token');
+    assert.equal(cancels[0].raw, '');
+    requests.push(...bridgeA.requests);
+  } finally {
+    await bridgeA.close();
+  }
+
+  // 2) importing 阶段已不可取消：停止后不得发 cancel，也不得显示 canceled；继续等待真实 done 并记入库。
+  const bridgeB = await startFakeBridge({
+    submit() { return { status: 202, body: { ok: true, task: { id: 'inside-import', status: 'queued' } } }; },
+    poll() {
+      return { status: 200, body: { ok: true, task: { id: 'inside-import', status: 'importing', progress: 0.8 } } };
+    }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridgeB.url, bridgeToken: 'bridge-test-token', skipExisting: false });
+    let stop = false;
+    let importingSeen = 0;
+    let doneSeen = 0;
+    const progress = [];
+    const result = await env.api.pushTweet(makeTweet({ id: '444444444' }), {
+      silent: true,
+      shouldStop: () => stop,
+      onProgress: (p) => {
+        progress.push(p);
+        if (!p.bridge) return;
+        if (p.bridge.status === 'importing') {
+          importingSeen += 1;
+          stop = true;
+          if (importingSeen >= 2) {
+            // 之后返回 done：通过控制 poll 的闭包切换状态。
+            bridgeB.setPoll(() => ({ status: 200, body: { ok: true, task: { id: 'inside-import', status: 'done', progress: 1, itemId: 'saved-while-stopping' } } }));
+          }
+        }
+        if (p.bridge.status === 'done') doneSeen += 1;
+      }
+    });
+    assert.equal(bridgeB.requests.some((r) => r.path.endsWith('/cancel')), false, 'importing 阶段不得调用取消接口');
+    assert.equal(importingSeen >= 2, true);
+    assert.ok(doneSeen >= 1, '最终真实状态应为 done，而不是 canceled');
+    const finalEvent = progress.filter((p) => p.bridge).at(-1);
+    assert.equal(finalEvent.bridge.status, 'done');
+    assert.equal(finalEvent.done, 1);
+    assert.equal(result.ok, false, '用户已停止整次推送，不宣称全部完成');
+    assert.equal(result.stopped, true);
+    assert.equal(result.saved, 1, 'importing 真实 done 后仍应计入库');
+    assert.equal(result.failed, 0, '已在入库的任务不得因停止被误报失败/取消');
+    assert.equal(result.committed.length, 1);
+  } finally {
+    await bridgeB.close();
+  }
+});
+
+test('轮询超时：明确报 BRIDGE_TIMEOUT 与任务 ID，未完成不计 saved，也不调用原直推', async () => {
+  const bridge = await startFakeBridge({
+    submit() { return { status: 202, body: { ok: true, task: { id: 'slow-task', status: 'queued' } } }; },
+    poll() { return { status: 200, body: { ok: true, task: { id: 'slow-task', status: 'queued' } } }; }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 10, skipExisting: false });
+    let waitCalls = 0;
+    env.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
+    let baseClock = null;
+    const originalSetTimeout = globalThis.setTimeout;
+    // 在首个 GET 得到 queued 后，把脚本可见时钟拨过 10 秒；不能真的等十秒。
+    env.sb.setTimeout = (fn, ms, ...args) => originalSetTimeout(() => {
+      if (ms === 5 && baseClock === null) {
+        baseClock = 11000;
+        env.clock.offset = baseClock;
+      }
+      fn(...args);
+    }, ms);
+    let stopChecks = 0;
+    const result = await env.api.pushTweet(makeTweet({ id: '555555555' }), { silent: true, shouldStop: () => { stopChecks += 1; return false; } });
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 0);
+    assert.equal(result.failed, 1);
+    assert.equal(result.stopped, false);
+    assert.equal(result.committed.length, 0);
+    assert.match(result.firstError, /BRIDGE_TIMEOUT/);
+    assert.match(result.firstError, /slow-task/);
+    assert.match(result.firstError, /超时/);
+    assert.match(result.firstError, /10 秒/);
+    assert.match(result.firstError, /下载桥超时/);
+    assert.equal(waitCalls, 0);
+    assert.ok(bridge.requests.filter((r) => r.method === 'GET').length >= 1);
+    assert.equal(bridge.requests.some((r) => r.path.endsWith('/cancel')), false);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('原生 Eagle 查重或作者文件夹定位不可用时桥模式优雅降级告警；查到已存在则跳过不提交', async () => {
+  let submitCount = 0;
+  const bridge = await startFakeBridge({
+    submit() {
+      submitCount += 1;
+      return { status: 202, body: { ok: true, task: { id: `skip-${submitCount}`, status: 'done', progress: 1, itemId: 'already' } } };
+    }
+  });
+  try {
+    const env = loadUserscript({
+      downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token',
+      skipExisting: true, bridgeTimeoutSeconds: 'not-a-number'
+    });
+    // 默认 skipExisting=true；让模拟的 Eagle 41595 查重接口明确抛错，桥应继续并告警。
+    env.api.eagle.findExisting = async () => { throw new Error('Eagle API 请求失败（Eagle 未运行？）'); };
+    const result = await env.api.pushTweet(makeTweet({ id: '666666666' }), { silent: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.saved, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], /查重不可用/);
+    assert.match(result.warnings[0], /可能重复入库/);
+    assert.equal(bridge.requests.filter((r) => r.path === '/tasks').length, 1);
+    assert.equal(env.api.config.bridgeTimeoutSeconds, 300, '非法超时配置归一为默认 300 秒');
+
+    // 可选的作者名文件夹依赖原 Eagle API；它不可用时回退到已选目录，仍走桥且两项告警都保留。
+    env.api.config.authorAsFolder = true;
+    env.api.eagle.resolveAuthorFolder = async () => { throw new Error('Eagle API 暂不可用'); };
+    const folderDegraded = await env.api.pushTweet(makeTweet({ id: '666666667' }), { silent: true });
+    assert.equal(folderDegraded.ok, true);
+    assert.equal(folderDegraded.saved, 1);
+    assert.equal(folderDegraded.failed, 0);
+    assert.equal(folderDegraded.warnings.length, 2);
+    assert.match(folderDegraded.warnings.join('\n'), /作者名文件夹/);
+    assert.match(folderDegraded.warnings.join('\n'), /查重不可用/);
+    assert.equal(bridge.requests.filter((r) => r.path === '/tasks').length, 2);
+    env.api.config.authorAsFolder = false;
+
+    // 查重确实命中（模拟原直推 API 可用）→ 记 skipped，不发桥任务、不误记 saved。
+    env.api.config.skipExisting = true;
+    env.api.eagle.findExisting = async () => true;
+    const before = bridge.requests.length;
+    const skipped = await env.api.pushTweet(makeTweet({ id: '666666666' }), { silent: true });
+    assert.equal(skipped.ok, true);
+    assert.equal(skipped.saved, 0);
+    assert.equal(skipped.skipped, 1);
+    assert.equal(skipped.failed, 0);
+    assert.equal(skipped.bridge, true);
+    assert.equal(bridge.requests.length, before, '已存在跳过不应提交新任务');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥响应的错误/坏数据边界：非 JSON、错误信封、done 缺 itemId、任务 ID 不匹配均不误判成功', async () => {
+  const modes = ['bad-json', 'error-envelope', 'done-no-item', 'id-mismatch', 'bad-status'];
+  const bridge = await startFakeBridge();
+  try {
+    for (const mode of modes) {
+      let submitted = false;
+      bridge.setSubmit(() => {
+        submitted = true;
+        return { status: 202, body: { ok: true, task: { id: 'edge-1', status: 'queued' } } };
+      });
+      bridge.setPoll(() => {
+        if (mode === 'bad-json') return { status: 200, raw: '<html>not json</html>' };
+        if (mode === 'error-envelope') return { status: 200, body: { ok: false, error: { code: 'QUEUE_FULL', message: '队列已满', details: { capacity: 10 } } } };
+        if (mode === 'done-no-item') return { status: 200, body: { ok: true, task: { id: 'edge-1', status: 'done', progress: 1 } } };
+        if (mode === 'id-mismatch') return { status: 200, body: { ok: true, task: { id: 'edge-other', status: 'done', itemId: 'x' } } };
+        if (mode === 'bad-status') return { status: 200, body: { ok: true, task: { id: 'edge-1', status: 'paused', progress: 0.4 } } };
+        return { status: 200, body: { ok: true, task: { id: 'edge-1', status: 'queued' } } };
+      });
+      const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', skipExisting: false });
+      const result = await env.api.pushTweet(makeTweet({ id: `77777777${modes.indexOf(mode)}` }), { silent: true });
+      assert.equal(result.ok, false, mode);
+      assert.equal(result.saved, 0, mode);
+      assert.equal(result.failed, 1, mode);
+      assert.equal(result.committed.length, 0, mode);
+      assert.ok(result.firstError.length > 0, mode);
+      if (mode === 'bad-json') assert.match(result.firstError, /BRIDGE_BAD_RESPONSE/);
+      if (mode === 'done-no-item') assert.match(result.firstError, /itemId/);
+      if (mode === 'id-mismatch') assert.match(result.firstError, /ID 不匹配/);
+      if (mode === 'error-envelope') {
+        assert.match(result.firstError, /QUEUE_FULL/);
+        assert.match(result.firstError, /队列已满/);
+      }
+      if (mode === 'bad-status') {
+        assert.match(result.firstError, /paused/);
+        assert.match(result.firstError, /BRIDGE_BAD_RESPONSE/);
+      }
+      assert.equal(submitted || mode === 'bad-json', true);
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('工具函数与凭据显示：payload 可选 filename、URL 校验、进度边界、输入框隐藏令牌', () => {
+  const env = loadUserscript({ downloadBridge: true, bridgeToken: 'secret-token-never-display' });
+  const { api } = env;
+  const baseTask = { url: 'https://example.test/a.jpg', name: 'n', website: 'https://x.com/a/status/1', annotation: 'a', filename: 'explicit.jpg' };
+  const payload = api.buildBridgeTaskPayload(baseTask, ['t'], ['folder-id']);
+  assert.equal(payload.filename, 'explicit.jpg');
+  assert.deepEqual(Object.keys(payload.headers), []);
+  assert.deepEqual(Array.from(payload.folders), ['folder-id']);
+  assert.equal(api.validateBridgeTaskUrl('https://example.test/a'), null);
+  assert.equal(api.validateBridgeTaskUrl('').code, 'INVALID_TASK_URL');
+  assert.equal(api.validateBridgeTaskUrl('ftp://example.test/a').code, 'INVALID_TASK_URL');
+  assert.equal(api.validateBridgeTaskUrl('https://user:' + 'x-pass' + '@example.test/a').code, 'INVALID_TASK_URL');
+  const progress = api.getBridgeTaskProgress({ id: 't1', status: 'downloading', progress: 2, bytes: -1, totalBytes: 'x', speedBps: Infinity });
+  assert.equal(progress.progress, 1);
+  assert.equal(progress.bytes, -1);
+  assert.equal(progress.totalBytes, null);
+  assert.equal(progress.speedBps, null);
+  assert.equal(api.getBridgeTaskProgress({ id: 't2', status: 'queued' }).status, 'queued');
+  assert.equal(api.formatBridgeTaskProgress({ status: 'queued', progress: null }), '排队中');
+  assert.equal(api.formatBridgeError(Object.assign(new Error('msg'), { code: 'E_CODE', taskId: 't9' })), 'msg（错误码：E_CODE，任务 ID：t9）');
+  // 密码框以掩码方式呈现；源码不把令牌写入 value 之外的日志或文本。
+  const source = SCRIPT;
+  const maskInput = source.match(/const makeSecretInput = [^]*?input\.type = show \? '([^']+)' : '([^']+)'/);
+  assert.ok(maskInput, '应存在令牌输入框显示切换');
+  assert.equal(source.includes("makeSecretInput(config.bridgeToken"), true);
+  assert.equal(source.includes('type = show ?'), true);
+});

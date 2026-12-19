@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.8.2
+// @version      1.8.3
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -87,12 +87,17 @@
     enableShortcuts: true,
     shortcutPush: 's',
     filenameFields: ['发布时间', '作者昵称', '作品标题', '作品ID'],
+    // 直推前由浏览器并发下载图片，再逐张转成 data URI 交给 Eagle v2 入库。
+    // 只改变取图端；提交、确认和入库的先后仍严格按推文/媒体顺序串行。
+    prefetchImages: true,
     // X 的图片走 pbs.twimg.com 参数化接口：orig=保持原格式取原图；jpeg/png/webp=转码
     imageFormat: 'orig'
   };
   const config = Object.assign({}, DEFAULT_CONFIG, GM_getValue(CONFIG_KEY, {}) || {});
   // 1.2.7 起内联注入固定开启；清掉旧版本遗留的关开关，避免老用户被永久关闭
   delete config.inlinePush;
+  // 旧配置没有该字段时沿用新默认开启；只有明确关闭过才保留关闭。
+  config.prefetchImages = config.prefetchImages !== false;
   const normalizeBridgeTimeoutSeconds = (value) => {
     if (value === null || value === undefined || typeof value === 'boolean') return DEFAULT_CONFIG.bridgeTimeoutSeconds;
     if (typeof value === 'string' && !value.trim()) return DEFAULT_CONFIG.bridgeTimeoutSeconds;
@@ -1165,7 +1170,12 @@
       v2: {
         path: '/api/v2/item/add',
         method: 'POST',
-        body: (p) => ({ url: p.url, name: p.name, website: p.website, tags: p.tags, annotation: p.annotation, folders: p.folders, headers: p.headers })
+        body: (p) => {
+          const body = { url: p.url, name: p.name, website: p.website, tags: p.tags, annotation: p.annotation, folders: p.folders, headers: p.headers };
+          // 浏览器预取的 data URI：Eagle v2 收到 base64 时直接解码入库，不再自行下载 url。
+          if (p.base64) body.base64 = p.base64;
+          return body;
+        }
       },
       v1: {
         path: '/api/item/addFromURL',
@@ -1642,7 +1652,7 @@
     },
 
     async addFromURL(task) {
-      return this.callApi('itemAdd', {
+      const params = {
         url: task.url,
         name: task.name,
         website: task.website,
@@ -1651,7 +1661,9 @@
         folders: Array.isArray(task.folders) ? task.folders.filter(Boolean) : [],
         headers: task.headers,
         modificationTime: task.modificationTime
-      });
+      };
+      if (task.base64) params.base64 = task.base64;
+      return this.callApi('itemAdd', params);
     }
   };
 
@@ -2565,6 +2577,9 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     switchRow.appendChild(makeCheck('跳过已存在的素材', config.skipExisting !== false, (value) => {
       config.skipExisting = value;
     }));
+    switchRow.appendChild(makeCheck('浏览器并发预取图片（按顺序入库更快）', config.prefetchImages !== false, (value) => {
+      config.prefetchImages = value;
+    }));
     switchRow.appendChild(makeCheck('作者名为标签（推送时带上作者 @handle）', config.authorAsTag === true, (value) => {
       config.authorAsTag = value;
     }));
@@ -2591,6 +2606,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     });
     addField('图片格式', imageFormat);
     addHint('X 图片走 pbs.twimg.com 的参数化取图（name=orig 恒为原图档）；GIF 恒用原格式，转码会变静图。视频走 video.twimg.com 的直链，档位取 bitrate 最高的 mp4。不选择标签时，素材不会写入任何标签。');
+    addHint('「浏览器并发预取图片」默认开启：最多同时预取 4 张原图，仍按推文和媒体顺序逐张交给 Eagle 入库；某张预取失败会自动回退 Eagle 原下载。关闭后恢复由 Eagle 逐张下载。');
 
     activePage = pageBatch;
     const batchChecks = document.createElement('div');
@@ -3094,6 +3110,278 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     };
   };
 
+  // ── 直推图片预取 ──
+  // Eagle 原直推要由 Eagle 单个下载器逐张取图，还要先等上一张真正入库才提交下一张。
+  // 这里用浏览器的 GM_xmlhttpRequest 提前并发取原图，并按「消费顺序」限制预取窗口：
+  // 下载可以并发，但只有前一张已确认入库，下一张才拿到 data URI 提交，顺序不变。
+  const MAX_PREFETCH_BYTES = 48 * 1024 * 1024;
+  const PREFETCH_TIMEOUT_MS = 60000;
+  const isPrefetchableImageTask = (task) => Boolean(task && /^https:\/\/pbs\.twimg\.com\/media\//i.test(String(task.url || '')));
+  const prefetchTaskKey = (task) => String((task && (task.dedupeTag || task.url)) || '');
+
+  const toUint8Array = (value) => {
+    if (!value) return null;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (Object.prototype.toString.call(value) === '[object ArrayBuffer]') return new Uint8Array(value);
+    return null;
+  };
+
+  // 每个 0x6000 字节块长度是 3 的倍数，可分别 btoa 后直接拼接，避免超大二进制串撑爆参数栈。
+  const arrayBufferToBase64 = (buffer) => {
+    const bytes = toUint8Array(buffer);
+    if (!bytes || bytes.byteLength === 0) return '';
+    const step = 0x6000;
+    let encoded = '';
+    for (let offset = 0; offset < bytes.byteLength; offset += step) {
+      const chunk = bytes.subarray(offset, Math.min(offset + step, bytes.byteLength));
+      encoded += btoa(String.fromCharCode.apply(null, chunk));
+    }
+    return encoded;
+  };
+
+  const normalizePrefetchMime = (raw) => {
+    const mime = String(raw || '').split(';')[0].trim().toLowerCase();
+    if (mime === 'image/jpg') return 'image/jpeg';
+    return /^image\/(?:jpeg|png|gif|webp|avif|bmp)$/.test(mime) ? mime : '';
+  };
+
+  const sniffPrefetchMime = (bytes) => {
+    if (!bytes || bytes.byteLength < 3) return '';
+    const ascii = (start, length) => String.fromCharCode.apply(null, bytes.subarray(start, start + length));
+    if (bytes.byteLength >= 8 && bytes[0] === 0x89 && ascii(1, 3) === 'PNG') return 'image/png';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes.byteLength >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) return 'image/gif';
+    if (bytes.byteLength >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') return 'image/webp';
+    if (bytes.byteLength >= 12 && ascii(4, 4) === 'ftyp' && ['avif', 'avis'].includes(ascii(8, 4))) return 'image/avif';
+    if (bytes.byteLength >= 2 && ascii(0, 2) === 'BM') return 'image/bmp';
+    return '';
+  };
+
+  const fetchPrefetchedImage = (task, options) => {
+    const opts = options || {};
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PREFETCH_TIMEOUT_MS;
+    const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : MAX_PREFETCH_BYTES;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let request = null;
+      let timer = null;
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(value);
+      };
+      const finishBytes = (raw, headers) => {
+        const bytes = toUint8Array(raw);
+        if (!bytes || bytes.byteLength === 0) {
+          finish(new Error('浏览器预取到空图片'));
+          return;
+        }
+        if (bytes.byteLength > maxBytes) {
+          finish(new Error(`图片超过预取上限（${Math.round(bytes.byteLength / 1024 / 1024)} MB）`));
+          return;
+        }
+        const headerMatch = String(headers || '').match(/(?:^|[\r\n])\s*content-type\s*:\s*([^\r\n]+)/i);
+        const mime = normalizePrefetchMime(headerMatch && headerMatch[1]) || sniffPrefetchMime(bytes);
+        if (!mime) {
+          finish(new Error('浏览器预取到的不是受支持的图片内容'));
+          return;
+        }
+        finish(null, { bytes, mime });
+      };
+      timer = setTimeout(() => {
+        try {
+          if (request && typeof request.abort === 'function') request.abort();
+        } catch (err) {
+          log.debug('abort prefetch timeout failed', err);
+        }
+        finish(new Error('浏览器预取图片超时'));
+      }, timeoutMs);
+      try {
+        request = GM_xmlhttpRequest({
+          method: 'GET',
+          url: task.url,
+          responseType: 'arraybuffer',
+          headers: eagle.buildDownloadHeaders(task.url) || {},
+          timeout: timeoutMs,
+          onload: (res) => {
+            if (settled) return;
+            const status = Number(res && res.status);
+            if (!(status >= 200 && status < 300)) {
+              finish(new Error(`浏览器预取图片 HTTP ${status || 0}`));
+              return;
+            }
+            const response = res && res.response;
+            const headers = String((res && res.responseHeaders) || '');
+            if (response && typeof response.arrayBuffer === 'function') {
+              response.arrayBuffer().then(
+                (ab) => finishBytes(ab, headers),
+                (err) => finish(err instanceof Error ? err : new Error('浏览器预取图片读取失败'))
+              );
+              return;
+            }
+            finishBytes(response, headers);
+          },
+          onerror: () => finish(new Error('浏览器预取图片网络错误')),
+          ontimeout: () => finish(new Error('浏览器预取图片超时')),
+          onabort: () => finish(new Error('浏览器预取图片已取消'))
+        });
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error('浏览器预取图片失败'));
+      }
+      if (typeof opts.onRequest === 'function' && request) opts.onRequest(request);
+    });
+  };
+
+  const createImagePrefetchSession = (options) => {
+    const opts = options || {};
+    const enabled = opts.enabled !== false && config.prefetchImages !== false;
+    const requestedConcurrency = Number(opts.concurrency);
+    const lookahead = Number.isFinite(requestedConcurrency) ? Math.max(1, Math.min(8, Math.floor(requestedConcurrency))) : 4;
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : PREFETCH_TIMEOUT_MS;
+    const maxBytes = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : MAX_PREFETCH_BYTES;
+    const pending = [];
+    const entries = new Map();
+    let active = 0;
+    let buffered = 0;
+    let closed = false;
+
+    const pump = () => {
+      while (!closed && active + buffered < lookahead && pending.length > 0) {
+        const entry = pending.shift();
+        if (!entry || entry.refs <= 0 || entry.status !== 'pending') continue;
+        entry.status = 'fetching';
+        active += 1;
+        fetchPrefetchedImage(entry.task, {
+          timeoutMs,
+          maxBytes,
+          onRequest: (handle) => { entry.handle = handle; }
+        }).then((result) => {
+          active -= 1;
+          entry.handle = null;
+          if (!closed && entry.refs > 0) {
+            entry.status = 'ready';
+            entry.result = result;
+            buffered += 1;
+          } else {
+            entry.status = 'dropped';
+          }
+          entry.resolve();
+          pump();
+        }, (err) => {
+          active -= 1;
+          entry.handle = null;
+          entry.status = closed || entry.refs <= 0 ? 'dropped' : 'failed';
+          entry.error = err;
+          entry.resolve();
+          pump();
+        });
+      }
+    };
+
+    const release = (entry) => {
+      if (!entry) return;
+      entry.refs -= 1;
+      if (entry.refs <= 0) {
+        if (entry.status === 'ready') buffered = Math.max(0, buffered - 1);
+        entries.delete(entry.key);
+        if ((entry.status === 'pending' || entry.status === 'fetching') && entry.handle && typeof entry.handle.abort === 'function') {
+          try {
+            entry.handle.abort();
+          } catch (err) {
+            log.debug('abort discarded prefetch failed', err);
+          }
+        }
+      }
+      pump();
+    };
+
+    const schedule = (tasks) => {
+      if (!enabled || closed) return;
+      (Array.isArray(tasks) ? tasks : []).forEach((task) => {
+        if (!isPrefetchableImageTask(task)) return;
+        const key = prefetchTaskKey(task);
+        if (!key) return;
+        const existingEntry = entries.get(key);
+        if (existingEntry) {
+          existingEntry.refs += 1;
+          return;
+        }
+        let resolve = () => {};
+        const settled = new Promise((done) => { resolve = done; });
+        const entry = {
+          key, task, refs: 1, status: 'pending', result: null, error: null, handle: null, settled, resolve
+        };
+        entries.set(entry.key, entry);
+        pending.push(entry);
+      });
+      pump();
+    };
+
+    const discard = (task) => {
+      if (!enabled || !task) return;
+      const entry = entries.get(prefetchTaskKey(task));
+      if (entry) release(entry);
+    };
+
+    const take = async (task, waitOptions) => {
+      if (!enabled || closed || !isPrefetchableImageTask(task)) return null;
+      const key = prefetchTaskKey(task);
+      if (!key) return null;
+      let entry = entries.get(key);
+      if (!entry) {
+        schedule([task]);
+        entry = entries.get(key);
+      }
+      if (!entry) return null;
+      const shouldStop = waitOptions && typeof waitOptions.shouldStop === 'function' ? waitOptions.shouldStop : null;
+      while (!closed && entry.refs > 0 && (entry.status === 'pending' || entry.status === 'fetching')) {
+        if (shouldStop && shouldStop()) return { aborted: true };
+        await Promise.race([entry.settled, sleep(80)]);
+      }
+      if (closed) return null;
+      if (shouldStop && shouldStop()) return { aborted: true };
+      if (entry.status === 'ready') {
+        let dataUrl = '';
+        try {
+          dataUrl = `data:${entry.result.mime};base64,${arrayBufferToBase64(entry.result.bytes)}`;
+        } catch (err) {
+          log.warn('图片预取编码失败，回退 Eagle 原下载', String((err && err.message) || err));
+        }
+        const result = dataUrl ? { dataUrl, mime: entry.result.mime, byteLength: entry.result.bytes.byteLength } : null;
+        release(entry);
+        return result;
+      }
+      if (entry.status === 'failed') {
+        log.warn('图片预取失败，回退 Eagle 原下载', String(task.url || ''), String((entry.error && entry.error.message) || entry.error || ''));
+      }
+      release(entry);
+      return null;
+    };
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      pending.length = 0;
+      entries.forEach((entry) => {
+        entry.refs = 0;
+        if ((entry.status === 'pending' || entry.status === 'fetching') && entry.handle && typeof entry.handle.abort === 'function') {
+          try {
+            entry.handle.abort();
+          } catch (err) {
+            log.debug('abort prefetch on close failed', err);
+          }
+        }
+        entry.resolve();
+      });
+      entries.clear();
+      buffered = 0;
+    };
+
+    return { enabled, lookahead, schedule, take, discard, close };
+  };
+
   // 单条推送到 Eagle：直推逐件「提交→确认入库→下一件」，桥逐件轮询到 done；悬浮卡/快捷键/时间线内联按钮共用
   const pushTweet = async (tweet, options) => {
     const opts = options || {};
@@ -3159,6 +3447,10 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     let processed = 0;
     let stopped = false;
     if (!silent) showToast(`正在推送到 Eagle（0/${tasks.length}）...`, 60000);
+    const sharedPrefetch = opts.prefetchSession || null;
+    const localPrefetch = sharedPrefetch ? null : createImagePrefetchSession();
+    const prefetchSession = sharedPrefetch || localPrefetch;
+    if (localPrefetch) localPrefetch.schedule(tasks);
     // Eagle 的下载队列是并发的：addFromURL 只代表排进队列，谁先下载完谁先入库。
     // 所以直推必须逐件等真正出现在素材库后再提交下一件；只等最后一批会把多图跨推文
     // 按下载完成先后交错入库（A1、B1、A2、B2）。即使批量面板传 confirm:false 也必须等。
@@ -3167,7 +3459,10 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     const committed = [];
     const skippedTasks = [];
     let done = 0;
+    let stopIndex = tasks.length;
+    try {
     for (let taskIndex = 0; taskIndex < tasks.length; taskIndex += 1) {
+      stopIndex = taskIndex;
       const task = tasks[taskIndex];
       if (opts.isPaused) {
         await pauseWait({ isPaused: opts.isPaused, shouldStop: opts.shouldStop });
@@ -3181,7 +3476,14 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
           skipped += 1;
           skippedTasks.push(task);
+          if (prefetchSession) prefetchSession.discard(task);
         } else {
+          const prefetched = prefetchSession ? await prefetchSession.take(task, { shouldStop: opts.shouldStop }) : null;
+          if (prefetched && prefetched.aborted) {
+            stopped = true;
+            firstError = firstError || `已停止：第 ${taskIndex + 1} 个媒体尚未提交`;
+            break;
+          }
           taskModificationTime = Math.max(Date.now(), eagle.lastDirectModificationTime + 1);
           eagle.lastDirectModificationTime = taskModificationTime;
           const payload = {
@@ -3195,6 +3497,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
             headers: eagle.buildDownloadHeaders(task.url),
             modificationTime: taskModificationTime
           };
+          if (prefetched && prefetched.dataUrl) payload.base64 = prefetched.dataUrl;
           let added = null;
           try {
             added = await eagle.addFromURL(payload);
@@ -3229,6 +3532,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
           eagle.lookupCache.delete(eagle.normalizeUrl(task.website) || task.website);
         }
       } catch (err) {
+        if (prefetchSession) prefetchSession.discard(task);
         failed += 1;
         firstError = firstError || String((err && err.message) || err);
         log.error('push failed', task, err);
@@ -3244,6 +3548,10 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       }
       // 每条完成都刷新进度：Eagle 侧慢/超时时用户能看到在动，而不是像「卡死」
       if (!silent) showToast(`正在推送到 Eagle（${done}/${tasks.length}）...`, 60000);
+    }
+    } finally {
+      if (localPrefetch) localPrefetch.close();
+      else if (sharedPrefetch && stopped) tasks.slice(stopIndex).forEach((task) => sharedPrefetch.discard(task));
     }
     const doneTasks = committed.concat(skippedTasks);
     if (doneTasks.length > 0) recordPushedTasks(tweet, doneTasks);
@@ -5614,10 +5922,12 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     let bridgeFailed = 0;
     let firstBridgeError = '';
     let bridgeWarning = '';
+    const batchPrefetch = !bridgeMode && config.prefetchImages !== false ? createImagePrefetchSession() : null;
+    if (batchPrefetch) batchPrefetch.schedule(list.reduce((all, entry) => all.concat(buildTasks(entry.tweet)), []));
     for (let i = 0; i < list.length; i += 1) {
       showToast(`批量推送中（${i + 1}/${list.length}）...`, 60000);
       try {
-        const result = await pushTweet(list[i].tweet);
+        const result = await pushTweet(list[i].tweet, batchPrefetch ? { prefetchSession: batchPrefetch } : undefined);
         if (result?.bridge) {
           bridgeSaved += result.saved || 0;
           bridgeSkipped += result.skipped || 0;
@@ -5643,6 +5953,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         log.warn('batch push failed', err);
       }
     }
+    if (batchPrefetch) batchPrefetch.close();
     busy = false;
     selectedIds.clear();
     selectedTweets.clear();
@@ -5888,7 +6199,8 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     globalThis.__xEagleBridgeTest = {
       config, DEFAULT_CONFIG, eagle, bridge, pushTweet, openSettings,
       buildBridgeTaskPayload, validateBridgeTaskUrl, getBridgeTaskProgress,
-      formatBridgeTaskProgress, formatBridgeError, normalizeBridgeTimeoutSeconds
+      formatBridgeTaskProgress, formatBridgeError, normalizeBridgeTimeoutSeconds,
+      isPrefetchableImageTask, arrayBufferToBase64, createImagePrefetchSession
     };
   }
 

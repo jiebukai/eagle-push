@@ -95,6 +95,10 @@ function xmlHttpRequestViaFetch(details) {
 
 /** 加载真实脚本，只 stub 油猴与浏览器加载期依赖；通过显式测试开关读取闭包内入口。 */
 function loadUserscript(seed = {}, hooks = {}) {
+  // 旧回归主要验证传输协议/顺序；未显式开启时不启用新的浏览器预取，保持隔离。
+  const effectiveSeed = Object.prototype.hasOwnProperty.call(seed, 'prefetchImages')
+    ? seed
+    : Object.assign({ prefetchImages: false }, seed);
   let configKey = null;
   const kv = new Map();
   const logs = [];
@@ -146,12 +150,13 @@ function loadUserscript(seed = {}, hooks = {}) {
     Date: FakeDate,
     GM_getValue(key, fallback) {
       if (!configKey) configKey = key;
-      if (key === configKey) return JSON.parse(JSON.stringify(seed));
+      if (key === configKey) return JSON.parse(JSON.stringify(effectiveSeed));
       return kv.has(key) ? kv.get(key) : fallback;
     },
     GM_setValue(key, value) { kv.set(key, value); },
     GM_xmlhttpRequest: hooks.xhr || xmlHttpRequestViaFetch,
     GM_registerMenuCommand() {},
+    btoa: globalThis.btoa,
     __X_EAGLE_BRIDGE_TEST__: true
   };
   vm.createContext(context);
@@ -932,4 +937,347 @@ test('父文件夹不可用时，直推和桥模式都在提交前中止并明�
     assert.equal(bridgeCalls, 0);
     assert.equal(createCalls, 0);
   }
+});
+
+test('图片预取默认开启且可关闭：旧配置迁移为开启，base64 编码分块后与标准结果一致', () => {
+  const migrated = loadUserscript({ prefetchImages: undefined, eagleURL: 'http://127.0.0.1:41595', folderId: 'old-config' });
+  assert.equal(migrated.api.DEFAULT_CONFIG.prefetchImages, true);
+  assert.equal(migrated.api.config.prefetchImages, true);
+  const disabled = loadUserscript({ prefetchImages: false });
+  assert.equal(disabled.api.config.prefetchImages, false);
+  assert.equal(disabled.api.createImagePrefetchSession().enabled, false);
+
+  const env = loadUserscript({ prefetchImages: true });
+  const bytes = Buffer.alloc(0x6000 * 2 + 17);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 31 + 7) % 256;
+  assert.equal(env.api.arrayBufferToBase64(bytes), bytes.toString('base64'));
+  assert.equal(env.api.arrayBufferToBase64(new Uint8Array(bytes.buffer, bytes.byteOffset + 3, bytes.length - 6)),
+    bytes.subarray(3, bytes.length - 3).toString('base64'));
+  assert.equal(env.api.arrayBufferToBase64(new Uint8Array(0)), '');
+  assert.equal(env.api.isPrefetchableImageTask({ url: 'https://pbs.twimg.com/media/abc?format=jpg&name=orig' }), true);
+  assert.equal(env.api.isPrefetchableImageTask({ url: 'https://video.twimg.com/ext_tw_video/abc/vid.mp4' }), false);
+});
+
+test('浏览器预取按推文/媒体严格顺序提交，且同时在途取图不超过并发上限', async () => {
+  const env = loadUserscript({
+    prefetchImages: true,
+    folderId: 'folder-prefetch',
+    skipExisting: false,
+    tags: ['预取测试']
+  });
+  const { api, sb } = env;
+  const names = ['prefetchA1', 'prefetchA2', 'prefetchB1', 'prefetchB2', 'prefetchC1', 'prefetchC2'];
+  const delays = { prefetchA1: 42, prefetchA2: 12, prefetchB1: 28, prefetchB2: 6, prefetchC1: 18, prefetchC2: 9 };
+  const source = {};
+  names.forEach((name, index) => {
+    source[name] = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.from(`${name}:${'payload-'.repeat(index + 4)}`)
+    ]);
+  });
+  const started = [];
+  const inflight = new Set();
+  let maxInFlight = 0;
+  sb.GM_xmlhttpRequest = (details) => {
+    const name = names.find((item) => details.url.includes(`/media/${item}?`));
+    assert.ok(name, `预取应请求原图：${details.url}`);
+    assert.equal(details.responseType, 'arraybuffer');
+    started.push(name);
+    inflight.add(name);
+    maxInFlight = Math.max(maxInFlight, inflight.size);
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      inflight.delete(name);
+      details.onload({
+        status: 200,
+        response: new Uint8Array(source[name]),
+        responseHeaders: 'content-type: image/jpg; charset=binary\r\n'
+      });
+    }, delays[name]);
+    return {
+      abort() {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        inflight.delete(name);
+        if (typeof details.onabort === 'function') details.onabort();
+      }
+    };
+  };
+
+  const submitted = [];
+  const confirmed = [];
+  api.eagle.addFromURL = async (payload) => {
+    const label = names.find((item) => payload.url.includes(`/media/${item}?`));
+    assert.ok(label);
+    submitted.push({ label, payload });
+    return { data: { id: `prefetch-new-${label}` } };
+  };
+  api.eagle.waitUntilIndexed = async (task, options) => {
+    const label = names.find((item) => task.url.includes(`/media/${item}?`));
+    confirmed.push(label);
+    assert.equal(options.expectedId, `prefetch-new-${label}`);
+    // 模拟 Eagle 入库确认快慢不一；下一张仍只能在本张确认之后提交。
+    await sleep(label.endsWith('A1') ? 14 : 2);
+    return true;
+  };
+  api.eagle.waitUntilAllIndexed = async () => true;
+
+  const session = api.createImagePrefetchSession();
+  const makeTasks = (id, labels) => labels.map((label, index) => ({
+    url: `https://pbs.twimg.com/media/${label}?format=jpg&name=orig`,
+    name: `${label}.jpg`,
+    website: `https://x.com/alice/status/${id}`,
+    annotation: label,
+    fileType: 'image',
+    index,
+    dedupeTag: `x:${id}:${index}:image`
+  }));
+  const aTasks = makeTasks('prefetch-A', ['prefetchA1', 'prefetchA2']);
+  session.schedule(aTasks.concat(
+    makeTasks('prefetch-B', ['prefetchB1', 'prefetchB2']),
+    makeTasks('prefetch-C', ['prefetchC1', 'prefetchC2'])
+  ));
+  const progressA = [];
+  const a = await api.pushTweet(makeTweet({ id: 'prefetch-A', media: [photo('prefetchA1'), photo('prefetchA2')] }), {
+    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session,
+    onProgress: (p) => progressA.push({ ...p })
+  });
+  const b = await api.pushTweet(makeTweet({ id: 'prefetch-B', media: [photo('prefetchB1'), photo('prefetchB2')] }), {
+    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session
+  });
+  const c = await api.pushTweet(makeTweet({ id: 'prefetch-C', media: [photo('prefetchC1'), photo('prefetchC2')] }), {
+    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session
+  });
+  session.close();
+
+  const expectedOrder = ['prefetchA1', 'prefetchA2', 'prefetchB1', 'prefetchB2', 'prefetchC1', 'prefetchC2'];
+  assert.deepEqual(submitted.map((item) => item.label), expectedOrder, '提交顺序必须严格按推文与图集顺序');
+  assert.deepEqual(confirmed, expectedOrder, '每张确认完成后才提交下一张');
+  assert.deepEqual(progressA.map((p) => [p.done, p.saved]), [[1, 1], [2, 2]]);
+  assert.deepEqual([a.ok, b.ok, c.ok], [true, true, true]);
+  assert.deepEqual([a.saved, b.saved, c.saved], [2, 2, 2]);
+  assert.equal(maxInFlight, 4, '只允许 4 张在途/待消费，既不串行慢等也不无限占内存');
+  assert.equal(started.length, 6, '消费掉前面的图片后会继续预取后面的图片');
+  assert.deepEqual(started.slice(0, 4), expectedOrder.slice(0, 4), '按队列顺序启动前 4 张');
+  for (const { label, payload } of submitted) {
+    assert.equal(payload.base64, `data:image/jpeg;base64,${source[label].toString('base64')}`);
+    assert.equal(payload.url, `https://pbs.twimg.com/media/${label}?format=jpg&name=orig`);
+    const group = label['prefetch'.length];
+    const index = label.endsWith('1') ? 1 : 2;
+    assert.ok(payload.name.includes(`prefetch-${group}`), '载荷仍保留原任务文件名');
+    assert.ok(payload.name.endsWith(`_0${index}`), '图集序号仍在文件名里');
+    assert.equal(payload.website, `https://x.com/alice/status/prefetch-${group}`);
+  }
+});
+
+test('预取失败不阻断推送：回退原图 URL 交给 Eagle 下载，不伪造 base64', async () => {
+  const env = loadUserscript({ prefetchImages: true, folderId: 'folder-prefetch', skipExisting: false });
+  const { api, sb } = env;
+  let prefetchRequests = 0;
+  sb.GM_xmlhttpRequest = (details) => {
+    prefetchRequests += 1;
+    let done = false;
+    setTimeout(() => {
+      if (done) return;
+      done = true;
+      details.onload({ status: 403, response: new Uint8Array(0), responseHeaders: 'content-type: text/html' });
+    }, 1);
+    return { abort() { done = true; } };
+  };
+  const added = [];
+  api.eagle.addFromURL = async (payload) => {
+    added.push({ ...payload });
+    return { data: { id: `fallback-${added.length}` } };
+  };
+  api.eagle.waitUntilIndexed = async () => true;
+  api.eagle.waitUntilAllIndexed = async () => true;
+
+  const result = await api.pushTweet(makeTweet({ id: 'fallback-A', media: [photo('fallbackA1'), photo('fallbackA2')] }), {
+    silent: true, confirm: false
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.saved, 2);
+  assert.equal(result.failed, 0);
+  assert.equal(prefetchRequests, 2, '两张图都先尝试预取');
+  assert.equal(added.length, 2);
+  assert.deepEqual(added.map((item) => item.url), [
+    'https://pbs.twimg.com/media/fallbackA1?format=jpg&name=orig',
+    'https://pbs.twimg.com/media/fallbackA2?format=jpg&name=orig'
+  ]);
+  assert.ok(added.every((item) => !Object.hasOwn(item, 'base64')), '回退载荷应与原直推一致，不添空 base64');
+  assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('HTTP 403')));
+});
+
+test('停止批次时立即取消挂起的预取，不等 60 秒，也不提交当前或后续媒体', async () => {
+  const env = loadUserscript({ prefetchImages: true, folderId: 'folder-prefetch', skipExisting: false });
+  const { api, sb } = env;
+  const events = [];
+  let submitted = 0;
+  sb.GM_xmlhttpRequest = (details) => {
+    events.push('start');
+    return {
+      abort() {
+        events.push('abort');
+        if (typeof details.onabort === 'function') details.onabort();
+      }
+    };
+  };
+  api.eagle.addFromURL = async () => { submitted += 1; return { data: { id: 'should-not-add' } }; };
+  api.eagle.waitUntilIndexed = async () => true;
+  api.eagle.waitUntilAllIndexed = async () => true;
+
+  const startedAt = Date.now();
+  const result = await api.pushTweet(makeTweet({ id: 'stop-A', media: [photo('stopA1'), photo('stopA2'), photo('stopA3')] }), {
+    silent: true, confirm: false,
+    shouldStop: () => Date.now() - startedAt >= 120
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(result.stopped, true);
+  assert.equal(result.saved, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(submitted, 0);
+  assert.ok(elapsed < 1500, `停止应在一秒多内返回，实际 ${elapsed}ms`);
+  assert.ok(events.includes('abort'), '挂起的浏览器请求必须被取消');
+  assert.match(result.firstError, /已停止/);
+});
+
+test('批量共享预取遇到停止会清理尚未消费的引用，恢复后能重新预取被取消的媒体', async () => {
+  const env = loadUserscript({ prefetchImages: true, folderId: 'folder-prefetch', skipExisting: false });
+  const { api, sb } = env;
+  const pending = new Map();
+  sb.GM_xmlhttpRequest = (details) => {
+    const name = /\/media\/([^?]+)/.exec(details.url)[1];
+    pending.set(name, details);
+    return {
+      abort() {
+        const entry = pending.get(name);
+        pending.delete(name);
+        if (entry && typeof entry.onabort === 'function') entry.onabort();
+      }
+    };
+  };
+  const added = [];
+  api.eagle.addFromURL = async (payload) => {
+    added.push(payload.url);
+    return { data: { id: `resume-${added.length}` } };
+  };
+  api.eagle.waitUntilIndexed = async () => true;
+  api.eagle.waitUntilAllIndexed = async () => true;
+  const finishOne = (name) => {
+    const details = pending.get(name);
+    assert.ok(details, `应存在 ${name} 的挂起请求`);
+    pending.delete(name);
+    details.onload({
+      status: 200,
+      response: new Uint8Array(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])),
+      responseHeaders: 'content-type: image/jpeg'
+    });
+  };
+
+  const session = api.createImagePrefetchSession();
+  const aTasks = [
+    { url: 'https://pbs.twimg.com/media/resumeA1?format=jpg&name=orig', dedupeTag: 'x:resume-A:0:image' },
+    { url: 'https://pbs.twimg.com/media/resumeA2?format=jpg&name=orig', dedupeTag: 'x:resume-A:1:image' }
+  ];
+  session.schedule(aTasks);
+  assert.deepEqual([...pending.keys()], ['resumeA1', 'resumeA2']);
+  const firstStartedAt = Date.now();
+  const first = await api.pushTweet(makeTweet({ id: 'resume-A', media: [photo('resumeA1'), photo('resumeA2')] }), {
+    silent: true, confirm: false, prefetchSession: session,
+    shouldStop: () => Date.now() - firstStartedAt >= 120
+  });
+  assert.equal(first.stopped, true);
+  assert.equal(first.saved, 0);
+  assert.deepEqual([...pending.keys()], [], '停止应取消当前推文尚未消费的预取');
+  assert.deepEqual(added, []);
+
+  // 同一会话恢复：批次再次排入这两张图，前面的 aborted 状态不能污染新请求。
+  session.schedule(aTasks);
+  assert.deepEqual([...pending.keys()], ['resumeA1', 'resumeA2']);
+  const secondPromise = api.pushTweet(makeTweet({ id: 'resume-A', media: [photo('resumeA1'), photo('resumeA2')] }), {
+    silent: true, confirm: false, prefetchSession: session
+  });
+  finishOne('resumeA1');
+  finishOne('resumeA2');
+  const second = await secondPromise;
+  assert.equal(second.ok, true);
+  assert.equal(second.saved, 2);
+  assert.deepEqual(added, [
+    'https://pbs.twimg.com/media/resumeA1?format=jpg&name=orig',
+    'https://pbs.twimg.com/media/resumeA2?format=jpg&name=orig'
+  ]);
+  session.close();
+  assert.deepEqual([...pending.keys()], []);
+});
+
+test('预取 data URI 只经 v2 item/add 的 base64 字段传给 Eagle；v1 自动退回原 URL 字段', async () => {
+  const env = loadUserscript({ prefetchImages: true });
+  const { api, sb } = env;
+  const requests = [];
+  sb.GM_xmlhttpRequest = (details) => {
+    requests.push({ url: details.url, method: details.method, body: details.data ? JSON.parse(details.data) : null });
+    details.onload({ status: 200, responseText: JSON.stringify({ status: 'success', data: { id: 'body-test-id' } }) });
+    return { abort() {} };
+  };
+  const dataUrl = 'data:image/jpeg;base64,/9j/4AEx';
+  const payload = {
+    url: 'https://pbs.twimg.com/media/body-test?format=jpg&name=orig',
+    name: 'body test_01', website: 'https://x.com/alice/status/100', tags: ['t'], annotation: 'note',
+    folders: ['f'], headers: { Referer: 'https://x.com/' }, modificationTime: 123, base64: dataUrl
+  };
+  api.eagle.apiStyle = 'v2';
+  await api.eagle.addFromURL(payload);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'http://127.0.0.1:41595/api/v2/item/add');
+  assert.equal(requests[0].body.base64, dataUrl);
+  assert.equal(requests[0].body.url, payload.url);
+  assert.equal(requests[0].body.name, payload.name);
+  assert.equal(requests[0].body.website, payload.website);
+  assert.deepEqual(requests[0].body.folders, ['f']);
+  assert.equal(Object.hasOwn(requests[0].body, 'modificationTime'), false, 'v2 继续不写额外字段');
+
+  api.eagle.apiStyle = 'v1';
+  await api.eagle.addFromURL(payload);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, 'http://127.0.0.1:41595/api/item/addFromURL');
+  assert.equal(requests[1].body.url, payload.url);
+  assert.equal(Object.hasOwn(requests[1].body, 'base64'), false, 'v1 不支持的 base64 不得泄漏进请求');
+});
+
+test('预取在响应头不可靠时按文件内容识别图片类型；网页内容不当成图片', async () => {
+  const env = loadUserscript({ prefetchImages: true });
+  const { api, sb } = env;
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5]);
+  sb.GM_xmlhttpRequest = (details) => {
+    const isPng = details.url.includes('/mimePng?');
+    setTimeout(() => {
+      details.onload(isPng
+        ? {
+            status: 200,
+            response: png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+            responseHeaders: 'content-type: application/octet-stream'
+          }
+        : {
+            status: 200,
+            response: new Uint8Array(Buffer.from('<!doctype html><title>blocked</title>')),
+            responseHeaders: 'content-type: text/html'
+          });
+    }, 1);
+    return { abort() {} };
+  };
+  const session = api.createImagePrefetchSession({ concurrency: 2 });
+  const good = { url: 'https://pbs.twimg.com/media/mimePng?format=png&name=orig', dedupeTag: 'mime:png' };
+  const bad = { url: 'https://pbs.twimg.com/media/mimeHtml?format=jpg&name=orig', dedupeTag: 'mime:html' };
+  session.schedule([good, bad]);
+  const goodResult = await session.take(good);
+  const badResult = await session.take(bad);
+  session.close();
+  assert.ok(goodResult);
+  assert.equal(goodResult.mime, 'image/png');
+  assert.equal(goodResult.dataUrl, `data:image/png;base64,${png.toString('base64')}`);
+  assert.equal(badResult, null, '取回错误内容时应当回退原直推，而不是把 HTML 装成图片');
+  assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('受支持的图片内容')));
 });

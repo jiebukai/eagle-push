@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.8.0
+// @version      1.8.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1412,6 +1412,59 @@
       return null;
     },
 
+    findFoldersByName(nodes, name) {
+      const target = String(name || '').trim();
+      const found = [];
+      if (!target) return found;
+      for (const node of Array.isArray(nodes) ? nodes : []) {
+        if (node && String(node.name || '').trim() === target) found.push(node);
+        found.push(...this.findFoldersByName(node && node.children, target));
+      }
+      return found;
+    },
+
+    targetFolderError(message) {
+      const err = new Error(message);
+      err.code = 'EAGLE_TARGET_FOLDER_UNAVAILABLE';
+      return err;
+    },
+
+    /**
+     * 定位用户选择的父文件夹。ID 失效时只允许按已保存的名称做唯一匹配并重新绑定；
+     * 不把失效 ID 或根目录当成父文件夹，否则作者夹和素材会被 Eagle 静默放到根层。
+     */
+    async resolveTargetFolder(force) {
+      const originalId = String(config.folderId || '');
+      if (!originalId) return null;
+      let tree = await this.getFolders(force);
+      let node = this.findFolderById(tree, originalId);
+      if (!node) {
+        tree = await this.getFolders(true);
+        node = this.findFolderById(tree, originalId);
+      }
+      if (!node) {
+        const declaredName = String(config.folderName || '').trim();
+        const sameName = declaredName ? this.findFoldersByName(tree, declaredName) : [];
+        if (sameName.length === 1) {
+          node = sameName[0];
+          config.folderId = node.id;
+          saveConfig();
+          log.warn('Eagle 目标文件夹 ID 已更新，已按保存的名称重新定位', { folderId: node.id });
+        } else {
+          const label = declaredName ? `「${declaredName}」` : '（设置中未保存名称）';
+          const why = sameName.length > 1
+            ? `当前素材库中有 ${sameName.length} 个同名文件夹，无法确定是哪一个`
+            : '在当前 Eagle 素材库中不存在；它可能已被删除、改名，或属于另一个素材库';
+          throw this.targetFolderError(`目标文件夹${label}${why}，请到脚本设置重新选择「目录」。`);
+        }
+      }
+      if (config.folderName !== node.name) {
+        config.folderName = node.name;
+        saveConfig();
+      }
+      return node;
+    },
+
     async createFolder(name, parentId) {
       const safe = String(name || '').trim();
       if (!safe) return '';
@@ -1450,21 +1503,27 @@
         this.folderTree = null;
         this.folderTreeAt = 0;
       }
-      const locate = async (tree) => {
-        const parentId = String(config.folderId || '');
-        const parentNode = parentId ? this.findFolderById(tree, parentId) : null;
-        // 目标文件夹已被删掉时 findFolderById 返回 null：此时退回根层，避免建出孤儿夹
-        const scope = parentId ? (parentNode ? parentNode.children : []) : tree;
-        return { parentId, found: this.findFolderByName(scope, safe) };
+      // 有设置父目录时必须先确认它真实存在；失败就中止本次推送，不退回素材库根层。
+      let parentNode = await this.resolveTargetFolder(false);
+      const locate = (tree) => {
+        if (parentNode) parentNode = this.findFolderById(tree, parentNode.id) || parentNode;
+        const scope = parentNode ? parentNode.children : tree;
+        return this.findFolderByName(scope, safe);
       };
-      let hit = await locate(await this.getFolders());
-      if (!hit.found) {
+      let found = locate(await this.getFolders());
+      if (!found) {
         // 缓存里没有：先强制刷新一次，确认 Eagle 侧确实没有同名文件夹再创建，
         // 否则会在作者改名/手动建夹之后重复建出一堆同名文件夹。
-        hit = await locate(await this.getFolders(true));
+        found = locate(await this.getFolders(true));
       }
-      if (hit.found && hit.found.id) return hit.found.id;
-      return await this.createFolder(safe, hit.parentId);
+      if (found && found.id) return found.id;
+      const parentId = parentNode ? parentNode.id : '';
+      const createdId = await this.createFolder(safe, parentId);
+      if (!createdId) {
+        const where = parentNode ? `「${parentNode.name}」下` : '素材库根层';
+        throw this.targetFolderError(`未能在${where}创建作者文件夹「${safe}」，请检查 Eagle 后重试。`);
+      }
+      return createdId;
     },
 
     normalizeUrl(url) {
@@ -3029,7 +3088,19 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         const authorFolderId = await eagle.resolveAuthorFolder(folderLabel, batchId);
         if (authorFolderId) targetFolderId = authorFolderId;
       } catch (err) {
-        // 定位异常不能把整批推送打断：退回目录所选的文件夹，至少素材还能进库
+        // 目标目录失效时不能退回根层硬推：那样素材会静默进错位置。其它临时异常
+        //（例如作者夹列表接口偶发失败）仍保留原来的回退到已选目录行为。
+        if (err && err.code === 'EAGLE_TARGET_FOLDER_UNAVAILABLE') {
+          const message = String(err.message || err);
+          log.warn('目标文件夹不可用，取消本次推送', err);
+          if (!silent) showToast(`❌ 未推送：${message}`, 10000);
+          return {
+            ok: false, saved: 0, skipped: 0, failed: tasks.length, unconfirmed: 0,
+            committed: [], doneTasks: [], stopped: false, processed: 0, total: tasks.length,
+            bridge: config.downloadBridge === true, firstError: message, error: message,
+            errors: [message], warnings: []
+          };
+        }
         log.warn('作者文件夹定位失败，回退到原目标文件夹', err);
         if (config.downloadBridge === true) {
           folderLookupWarning = '原生 Eagle API 不可用，无法定位或创建作者名文件夹，已改用设置中的「目录」文件夹继续推送';
@@ -4476,7 +4547,8 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       } else if (result && ((result.saved || 0) > 0 || (result.skipped || 0) > 0)) {
         batchProgress.message = `已完成：成功 ${result.saved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}`;
       } else {
-        batchProgress.message = `未完成：成功 ${result?.saved || 0}，跳过 ${result?.skipped || 0}，失败 ${result?.failed || 0}`;
+        const detail = result?.firstError ? `；原因：${result.firstError}` : '';
+        batchProgress.message = `未完成：成功 ${result?.saved || 0}，跳过 ${result?.skipped || 0}，失败 ${result?.failed || 0}${detail}`;
       }
     } catch (err) {
       batchProgress.message = `推送失败：${String((err && err.message) || err)}`;

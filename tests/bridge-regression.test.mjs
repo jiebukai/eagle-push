@@ -711,3 +711,98 @@ test('工具函数与凭据显示：payload 可选 filename、URL 校验、进�
   assert.equal(source.includes("makeSecretInput(config.bridgeToken"), true);
   assert.equal(source.includes('type = show ?'), true);
 });
+
+test('目标父文件夹：ID 失效时按唯一名称重新绑定；同名歧义或不存在时拒绝猜根目录', async () => {
+  const env = loadUserscript({ folderId: 'old-twitter', folderName: 'Twitter', authorAsFolder: true });
+  const { api } = env;
+  const twitterTree = [{
+    id: 'twitter-new', name: 'Twitter', children: [
+      { id: 'alice-under-twitter', name: 'Alice', children: [] }
+    ]
+  }];
+  api.eagle.getFolders = async () => twitterTree;
+  const created = [];
+  api.eagle.createFolder = async (name, parentId) => { created.push([name, parentId]); return 'new-child'; };
+
+  assert.equal(await api.eagle.resolveAuthorFolder('Alice', 'batch-rebind'), 'alice-under-twitter');
+  assert.equal(api.config.folderId, 'twitter-new');
+  assert.equal(api.config.folderName, 'Twitter');
+  assert.equal(env.kv.get(env.configKey).folderId, 'twitter-new');
+  assert.deepEqual(created, []);
+
+  const duplicate = loadUserscript({ folderId: 'gone', folderName: 'Twitter', authorAsFolder: true });
+  duplicate.api.eagle.getFolders = async () => [
+    { id: 't1', name: 'Twitter', children: [] },
+    { id: 't2', name: 'Twitter', children: [] }
+  ];
+  duplicate.api.eagle.createFolder = async (...args) => { created.push(args); return 'bad'; };
+  await assert.rejects(() => duplicate.api.eagle.resolveAuthorFolder('Alice', 'batch-ambiguous'),
+    (err) => err.code === 'EAGLE_TARGET_FOLDER_UNAVAILABLE' && err.message.includes('2 个同名文件夹'));
+
+  const missing = loadUserscript({ folderId: 'gone', folderName: 'Twitter', authorAsFolder: true });
+  missing.api.eagle.getFolders = async () => [{ id: 'other', name: '其它目录', children: [] }];
+  missing.api.eagle.createFolder = async (...args) => { created.push(args); return 'bad'; };
+  await assert.rejects(() => missing.api.eagle.resolveAuthorFolder('Alice', 'batch-missing'),
+    (err) => err.code === 'EAGLE_TARGET_FOLDER_UNAVAILABLE' && err.message.includes('「Twitter」') && err.message.includes('不存在'));
+  assert.deepEqual(created, [], '无法确认父文件夹时绝不能创建作者夹或退回根目录');
+});
+
+test('作者文件夹：在用户选中的父夹下复用或创建，传给直推的 folders 是作者子夹', async () => {
+  const env = loadUserscript({
+    folderId: 'twitter-root-id', folderName: 'Twitter', authorAsFolder: true, skipExisting: false
+  });
+  const { api, sb } = env;
+  const tree = [{ id: 'twitter-root-id', name: 'Twitter', children: [] }];
+  api.eagle.getFolders = async () => tree;
+  api.eagle.getApiStyle = async () => 'v1';
+  const sent = [];
+  let createdArgs = null;
+  api.eagle.createFolder = async (name, parentId) => {
+    createdArgs = [name, parentId];
+    const child = { id: 'created-alice', name, children: [] };
+    tree[0].children.push(child);
+    return child.id;
+  };
+  api.eagle.addFromURL = async (payload) => { sent.push(payload); };
+  api.eagle.waitUntilAllIndexed = async () => true;
+  sb.GM_xmlhttpRequest = () => { throw new Error('直推不应走下载桥'); };
+
+  const result = await api.pushTweet(makeTweet(), { silent: true, batchKey: 'batch-create-author' });
+  assert.equal(result.ok, true);
+  assert.equal(result.saved, 1);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(createdArgs, ['Alice', 'twitter-root-id']);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(Array.from(sent[0].folders), ['created-alice']);
+  assert.equal(api.config.folderId, 'twitter-root-id', '创建作者夹不能改写用户选择的父夹');
+});
+
+test('父文件夹不可用时，直推和桥模式都在提交前中止并明确报错，不把作品推到根目录', async () => {
+  for (const downloadBridge of [false, true]) {
+    const env = loadUserscript({
+      folderId: 'deleted-twitter-id', folderName: 'Twitter', authorAsFolder: true,
+      downloadBridge, bridgeToken: 'test-bridge-token'
+    });
+    const { api, sb } = env;
+    api.eagle.getFolders = async () => [{ id: 'some-other-folder', name: '其它目录', children: [] }];
+    let eagleCalls = 0;
+    let bridgeCalls = 0;
+    let createCalls = 0;
+    api.eagle.addFromURL = async () => { eagleCalls += 1; };
+    api.eagle.createFolder = async () => { createCalls += 1; return 'must-not-create'; };
+    sb.GM_xmlhttpRequest = () => { bridgeCalls += 1; throw new Error('目标目录失效时不应请求下载桥'); };
+
+    const result = await api.pushTweet(makeTweet(), { silent: true, batchKey: `batch-bad-parent-${downloadBridge}` });
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 0);
+    assert.equal(result.skipped, 0);
+    assert.equal(result.failed, 1);
+    assert.equal(result.processed, 0);
+    assert.equal(result.total, 1);
+    assert.equal(result.bridge, downloadBridge);
+    assert.match(result.firstError, /目标文件夹「Twitter」.*不存在/);
+    assert.equal(eagleCalls, 0);
+    assert.equal(bridgeCalls, 0);
+    assert.equal(createCalls, 0);
+  }
+});

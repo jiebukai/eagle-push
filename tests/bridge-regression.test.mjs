@@ -200,7 +200,7 @@ test('配置迁移与默认值：缺省/旧配置默认直推，超时钳制且�
   assert.equal(weird.api.config.bridgeTimeoutSeconds, 300);
 });
 
-test('默认直推逐项保留：载荷、确认入库和返回值不变，不触碰桥', async () => {
+test('默认直推逐件确认：载荷保留并带唯一时间标记，确认后才计成功、不触碰桥', async () => {
   const env = loadUserscript({
     eagleURL: 'http://127.0.0.1:41595',
     eagleToken: 'direct-token',
@@ -209,9 +209,10 @@ test('默认直推逐项保留：载荷、确认入库和返回值不变，不�
     tags: ['tagA']
   });
   const { api, sb } = env;
-  const calls = { bridge: 0, add: [], wait: [], normalized: [] };
-  const originals = { add: api.eagle.addFromURL, wait: api.eagle.waitUntilAllIndexed, xhr: sb.GM_xmlhttpRequest };
-  api.eagle.addFromURL = async (payload) => { calls.add.push(payload); };
+  const calls = { bridge: 0, add: [], wait: [], ordered: [] };
+  const originals = { add: api.eagle.addFromURL, wait: api.eagle.waitUntilAllIndexed, indexed: api.eagle.waitUntilIndexed, xhr: sb.GM_xmlhttpRequest };
+  api.eagle.addFromURL = async (payload) => { calls.add.push(payload); return { data: { id: 'new-item-id' } }; };
+  api.eagle.waitUntilIndexed = async (task, options) => { calls.ordered.push([task.index, options]); return true; };
   api.eagle.waitUntilAllIndexed = async (pending) => { calls.wait.push(pending.map((t) => t.index)); return true; };
   // 当前脚本模块在加载时已捕获 GM_xmlhttpRequest；若误入桥会真正尝试请求并失败，故用闭包外标记加报错确认。
   sb.GM_xmlhttpRequest = (...args) => { calls.bridge += 1; throw new Error('直推不应调用桥'); };
@@ -229,12 +230,19 @@ test('默认直推逐项保留：载荷、确认入库和返回值不变，不�
   assert.equal(result.total, 1);
   assert.equal(Object.hasOwn(result, 'bridge'), false);
   assert.equal(calls.add.length, 1);
-  assert.deepEqual(Object.keys(calls.add[0]), ['url', 'name', 'website', 'tags', 'folders', 'annotation', 'headers']);
+  assert.deepEqual(Object.keys(calls.add[0]), ['url', 'name', 'website', 'tags', 'folders', 'annotation', 'headers', 'modificationTime']);
   assert.equal(calls.add[0].url, 'https://pbs.twimg.com/media/bridgeAAA?format=jpg&name=orig');
   assert.deepEqual(Array.from(calls.add[0].folders), ['folder-direct']);
   assert.deepEqual(Array.from(calls.add[0].tags), ['tagA']);
   assert.equal(calls.add[0].headers.Referer, 'https://x.com/');
   assert.equal(calls.add[0].headers['User-Agent'], 'BridgeRegressionTest/1.0');
+  assert.ok(Number.isSafeInteger(calls.add[0].modificationTime) && calls.add[0].modificationTime > 0);
+  assert.equal(calls.ordered.length, 1);
+  assert.equal(calls.ordered[0][0], 0);
+  assert.equal(calls.ordered[0][1].expectedId, 'new-item-id');
+  assert.equal(calls.ordered[0][1].modificationTime, calls.add[0].modificationTime);
+  assert.equal(calls.ordered[0][1].timeoutMs, 120000);
+  assert.equal(calls.ordered[0][1].readyTimeoutMs, 15000);
   assert.equal(calls.wait.length, 1, '原直推后台确认仍必须调用');
   assert.deepEqual(Array.from(calls.wait[0]), [0]);
   assert.equal(progress.length, 1);
@@ -246,8 +254,126 @@ test('默认直推逐项保留：载荷、确认入库和返回值不变，不�
   // 还原外部 stub 不是必须（VM 隔离），这里仅确认原对象存在并可恢复。
   api.eagle.addFromURL = originals.add;
   api.eagle.waitUntilAllIndexed = originals.wait;
+  api.eagle.waitUntilIndexed = originals.indexed;
   sb.GM_xmlhttpRequest = originals.xhr;
   await sleep(0);
+});
+
+test('批量直推按推文和媒体顺序串行入库：A1→A2→B1→B2，不同推文不并发提交', async () => {
+  const env = loadUserscript({
+    eagleURL: 'http://127.0.0.1:41595', folderId: 'folder-order', skipExisting: false, tags: ['顺序测试']
+  });
+  const { api } = env;
+  const delays = { bridgeA1: 8, bridgeA2: 35, bridgeB1: 14, bridgeB2: 24 };
+  const submitted = [];
+  const indexed = [];
+  const items = new Map();
+  const payloadTimes = [];
+  let pending = 0;
+  let maxPending = 0;
+  let nextId = 0;
+  api.eagle.waitUntilAllIndexed = async () => true;
+  api.eagle.addFromURL = async (payload) => {
+    const label = Object.keys(delays).find((key) => payload.url.includes(key));
+    assert.ok(label, '测试素材 URL 应可识别');
+    submitted.push(label);
+    payloadTimes.push(payload.modificationTime);
+    pending += 1;
+    maxPending = Math.max(maxPending, pending);
+    const id = `new-item-${++nextId}`;
+    setTimeout(() => {
+      pending -= 1;
+      items.set(id, { id, url: payload.website, name: payload.name });
+      indexed.push(label);
+    }, delays[label]);
+    return { data: { id } };
+  };
+  api.eagle.waitUntilIndexed = async (task, options) => {
+    assert.match(options.expectedId, /^new-item-/);
+    const deadline = Date.now() + 1000;
+    while (!items.has(options.expectedId) && Date.now() < deadline) await sleep(1);
+    return items.has(options.expectedId);
+  };
+
+  const progressA = [];
+  const a = await api.pushTweet(makeTweet({ id: 'order-A', media: [photo('bridgeA1'), photo('bridgeA2')] }), {
+    silent: true, confirm: false, batchKey: 'batch:order', onProgress: (p) => progressA.push({ ...p })
+  });
+  const b = await api.pushTweet(makeTweet({ id: 'order-B', media: [photo('bridgeB1'), photo('bridgeB2')] }), {
+    silent: true, confirm: false, batchKey: 'batch:order'
+  });
+  assert.deepEqual([a.ok, a.saved, a.unconfirmed, a.processed, a.total], [true, 2, 0, 2, 2]);
+  assert.deepEqual([b.ok, b.saved, b.unconfirmed, b.processed, b.total], [true, 2, 0, 2, 2]);
+  assert.deepEqual(submitted, ['bridgeA1', 'bridgeA2', 'bridgeB1', 'bridgeB2']);
+  assert.deepEqual(indexed, ['bridgeA1', 'bridgeA2', 'bridgeB1', 'bridgeB2']);
+  assert.equal(maxPending, 1, '上一件真正入库前不能把下一件交给 Eagle');
+  assert.deepEqual(progressA.map((p) => [p.done, p.saved]), [[1, 1], [2, 2]]);
+  for (let i = 1; i < payloadTimes.length; i += 1) assert.ok(payloadTimes[i] > payloadTimes[i - 1], '提交时间标记严格递增');
+});
+
+test('直推入库确认超时：不提交后续媒体、不虚报成功；v1 时间标记只认新条目', async () => {
+  const env = loadUserscript({ folderId: 'folder-timeout', skipExisting: false });
+  const { api } = env;
+  const submitted = [];
+  let fullWaitCalls = 0;
+  let progressCalls = 0;
+  api.eagle.addFromURL = async (payload) => { submitted.push(payload); return {}; };
+  api.eagle.waitUntilIndexed = async () => false;
+  api.eagle.waitUntilAllIndexed = async () => { fullWaitCalls += 1; return true; };
+  const result = await api.pushTweet(makeTweet({ id: 'timeout-A', media: [photo('bridgeA1'), photo('bridgeA2')] }), {
+    silent: true, confirm: true, onProgress: () => { progressCalls += 1; }
+  });
+  assert.equal(submitted.length, 1, '首张未确认入库，第二张不得提交');
+  assert.equal(result.ok, false);
+  assert.equal(result.saved, 0);
+  assert.equal(result.failed, 0);
+  assert.equal(result.unconfirmed, 1);
+  assert.equal(result.stopped, true);
+  assert.equal(result.processed, 0);
+  assert.equal(result.total, 2);
+  assert.equal(result.committed.length, 0);
+  assert.match(result.firstError, /等待 Eagle 入库超时/);
+  assert.match(result.firstError, /已停止提交后续 1 个媒体/);
+  assert.equal(progressCalls, 0);
+  assert.equal(fullWaitCalls, 0);
+
+  // v1 返回相同 URL/文件名的旧条目时不得误判为本次提交已入库。
+  const fresh = loadUserscript({ folderId: 'folder-marker' });
+  const task = { url: 'https://pbs.twimg.com/media/same.jpg', name: 'same', website: 'https://x.com/a/status/1' };
+  fresh.api.eagle.callApi = async () => ({ data: [
+    { id: 'old', url: task.website, name: task.name, modificationTime: 111 },
+    { id: 'new', url: task.website, name: task.name, modificationTime: 222 }
+  ] });
+  assert.equal(await fresh.api.eagle.findExisting(task, { fresh: true }), true);
+  assert.equal(await fresh.api.eagle.findExisting(task, { fresh: true, modificationTime: 999 }), false);
+  assert.equal(await fresh.api.eagle.findExisting(task, { fresh: true, modificationTime: 222 }), true);
+  assert.equal(await fresh.api.eagle.findExisting(task, { fresh: true, expectedId: 'new' }), true);
+  assert.equal(await fresh.api.eagle.findExisting(task, { fresh: true, expectedId: 'other' }), false);
+});
+
+test('直推入库确认区分排队与下载完成：size=0 继续等，size>0 才放行，长期为 0 有兜底', async () => {
+  const env = loadUserscript();
+  const eagle = env.api.eagle;
+  const task = { name: 'same', website: 'https://x.com/a/status/2' };
+  let size = 0;
+  let calls = 0;
+  eagle.callApi = async () => {
+    calls += 1;
+    return { data: [{ id: 'new-id', url: task.website, name: task.name, modificationTime: 777, size }] };
+  };
+  let settled = false;
+  const waiting = eagle.waitUntilIndexed(task, { expectedId: 'new-id', modificationTime: 777, timeoutMs: 300, readyTimeoutMs: 30, intervalMs: 2 });
+  waiting.then(() => { settled = true; });
+  await sleep(12);
+  assert.equal(settled, false, '条目已出现但 size=0（仍在下载）时不能提前放行');
+  size = 4096;
+  assert.equal(await waiting, true);
+  assert.ok(calls >= 2, '必须重新查询到 size>0 才确认入库');
+
+  size = 0;
+  const started = Date.now();
+  assert.equal(await eagle.waitUntilIndexed(task, { expectedId: 'new-id', timeoutMs: 300, readyTimeoutMs: 30, intervalMs: 2 }), true);
+  assert.ok(Date.now() - started >= 20, '始终 size=0 时先等 readyTimeoutMs，再按兼容兜底继续');
 });
 
 test('桥成功路径：Bearer 鉴权、完整载荷、状态轮询到 done 才计入库、不调用原直推', async () => {
@@ -764,6 +890,7 @@ test('作者文件夹：在用户选中的父夹下复用或创建，传给直�
     return child.id;
   };
   api.eagle.addFromURL = async (payload) => { sent.push(payload); };
+  api.eagle.waitUntilIndexed = async () => true;
   api.eagle.waitUntilAllIndexed = async () => true;
   sb.GM_xmlhttpRequest = () => { throw new Error('直推不应走下载桥'); };
 

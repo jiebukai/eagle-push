@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.8.1
+// @version      1.8.2
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1170,7 +1170,7 @@
       v1: {
         path: '/api/item/addFromURL',
         method: 'POST',
-        body: (p) => ({ url: p.url, name: p.name, website: p.website, tags: p.tags, annotation: p.annotation, folderIds: p.folders, headers: p.headers })
+        body: (p) => ({ url: p.url, name: p.name, website: p.website, tags: p.tags, annotation: p.annotation, folderIds: p.folders, headers: p.headers, modificationTime: p.modificationTime })
       }
     }
   };
@@ -1185,6 +1185,7 @@
     tagNamesAt: 0,
     lookupCache: new Map(),
     batchKey: '',
+    lastDirectModificationTime: 0,
 
     request(path, method, data) {
       return new Promise((resolve, reject) => {
@@ -1538,12 +1539,18 @@
       return left.replace(/\.[a-z0-9]{1,5}$/i, '') === right.replace(/\.[a-z0-9]{1,5}$/i, '');
     },
 
-    /** 按来源 URL + 文件名在 Eagle 里查重（v1 的 url 查询是子串匹配，必须逐条复核） */
-    async findExisting(task, options) {
+    /**
+     * 按来源 URL + 文件名在 Eagle 里查重（v1 的 url 查询是子串匹配，必须逐条复核）。
+     * 确认刚提交的媒体时还可限定 Eagle 返回的条目 id，或 v1 接口原样保留的 modificationTime，
+     * 避免库里原有同名素材让等待“秒过”，也使 skipExisting=false 的重复推送仍能判清新的那一次入库。
+     */
+    async findExistingItem(task, options) {
       const website = String(task?.website || '').trim();
-      if (!website) return false;
+      if (!website) return null;
       const cacheKey = this.normalizeUrl(website) || website;
       const fresh = Boolean(options && options.fresh);
+      const expectedId = options && options.expectedId ? String(options.expectedId) : '';
+      const expectedModificationTime = Number(options && options.modificationTime) || 0;
       if (fresh) this.lookupCache.delete(cacheKey);
       let items = this.lookupCache.get(cacheKey);
       if (!Array.isArray(items)) {
@@ -1552,10 +1559,27 @@
         this.lookupCache.set(cacheKey, items);
       }
       const targetUrl = this.normalizeUrl(website);
-      return items.some((item) => {
+      return items.find((item) => {
         if (this.normalizeUrl(item?.url || '') !== targetUrl) return false;
-        return this.isSameName(item?.name, task?.name);
-      });
+        if (!this.isSameName(item?.name, task?.name)) return false;
+        if (expectedId) return String(item?.id || '') === expectedId;
+        if (expectedModificationTime > 0) return Number(item?.modificationTime) === expectedModificationTime;
+        return true;
+      }) || null;
+    },
+
+    async findExisting(task, options) {
+      return Boolean(await this.findExistingItem(task, options));
+    },
+
+    /**
+     * Eagle 排队时就会把条目写进列表，此时 size 还是 0，下载完成后才变成正数。
+     * size 缺失（老版本或其它接口）不能当成 0；只有明确为 0 才继续等。
+     */
+    isItemReady(item) {
+      if (!item) return false;
+      const size = Number(item.size);
+      return !(Number.isFinite(size) && size === 0);
     },
 
     /**
@@ -1567,21 +1591,35 @@
       const opts = options || {};
       const timeoutMs = Number(opts.timeoutMs || 30000);
       const intervalMs = Number(opts.intervalMs || 800);
-      const deadline = Date.now() + timeoutMs;
+      // 个别 Eagle 直链条目的 size 会一直是 0：已出现后最多再等这么久就放行，避免整批永远卡住。
+      const readyTimeoutMs = Number(opts.readyTimeoutMs) > 0 ? Number(opts.readyTimeoutMs) : 15000;
+      const started = Date.now();
+      const deadline = started + timeoutMs;
+      let firstFoundAt = 0;
       let round = 0;
       for (;;) {
         round += 1;
-        let hit = false;
+        let found = null;
         try {
-          hit = await this.findExisting(task, { fresh: true });
+          found = await this.findExistingItem(task, { fresh: true, expectedId: opts.expectedId, modificationTime: opts.modificationTime });
         } catch (err) {
           log.debug('waitUntilIndexed lookup failed', err);
         }
-        if (hit) return true;
+        if (found) {
+          if (this.isItemReady(found)) return true;
+          if (!firstFoundAt) firstFoundAt = Date.now();
+          if (Date.now() - firstFoundAt >= readyTimeoutMs) {
+            log.debug('waitUntilIndexed item size stays 0; continue as ready', task?.url);
+            return true;
+          }
+        }
+        if (typeof opts.shouldStop === 'function' && opts.shouldStop()) return false;
         if (Date.now() >= deadline) return false;
         // 前两次只歇 120ms；之后 500→2000ms 递增，轮询次数少一半以上
-        const pause = round <= 2 ? 120 : Math.min(intervalMs * Math.ceil((round - 2) / 2), 2000);
-        await sleep(pause);
+        let pause = round <= 2 ? 120 : Math.min(intervalMs * Math.ceil((round - 2) / 2), 2000);
+        const readyLeft = firstFoundAt ? firstFoundAt + readyTimeoutMs - Date.now() : pause;
+        pause = Math.min(pause, readyLeft, deadline - Date.now());
+        if (pause > 0) await sleep(pause);
       }
     },
 
@@ -1611,7 +1649,8 @@
         tags: Array.isArray(task.tags) ? task.tags : [],
         annotation: task.annotation || '',
         folders: Array.isArray(task.folders) ? task.folders.filter(Boolean) : [],
-        headers: task.headers
+        headers: task.headers,
+        modificationTime: task.modificationTime
       });
     }
   };
@@ -3055,7 +3094,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     };
   };
 
-  // 单条推送到 Eagle：构建任务→逐条提交→统一确认入库。悬浮卡/快捷键/时间线内联按钮共用
+  // 单条推送到 Eagle：直推逐件「提交→确认入库→下一件」，桥逐件轮询到 done；悬浮卡/快捷键/时间线内联按钮共用
   const pushTweet = async (tweet, options) => {
     const opts = options || {};
     const silent = opts.silent === true;
@@ -3120,12 +3159,16 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     let processed = 0;
     let stopped = false;
     if (!silent) showToast(`正在推送到 Eagle（0/${tasks.length}）...`, 60000);
-    // 两段式（与小红书 1.4.0 相同）：先把所有文件「提交」给 Eagle（只是入 Eagle 自己的
-    // 下载队列，与 X 页面无关），下载由 Eagle 本地并发完成；全部提交后再统一确认入库。
+    // Eagle 的下载队列是并发的：addFromURL 只代表排进队列，谁先下载完谁先入库。
+    // 所以直推必须逐件等真正出现在素材库后再提交下一件；只等最后一批会把多图跨推文
+    // 按下载完成先后交错入库（A1、B1、A2、B2）。即使批量面板传 confirm:false 也必须等。
+    // v2 返回新条目 id；v1 不返回 id，用本次提交专属的 modificationTime 辨认新条目。
+    const orderWaitMs = 120000;
     const committed = [];
     const skippedTasks = [];
     let done = 0;
-    for (const task of tasks) {
+    for (let taskIndex = 0; taskIndex < tasks.length; taskIndex += 1) {
+      const task = tasks[taskIndex];
       if (opts.isPaused) {
         await pauseWait({ isPaused: opts.isPaused, shouldStop: opts.shouldStop });
       }
@@ -3133,11 +3176,14 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         stopped = true;
         break;
       }
+      let taskModificationTime = 0;
       try {
         if (config.skipExisting !== false && await eagle.findExisting(task, { fresh: true })) {
           skipped += 1;
           skippedTasks.push(task);
         } else {
+          taskModificationTime = Math.max(Date.now(), eagle.lastDirectModificationTime + 1);
+          eagle.lastDirectModificationTime = taskModificationTime;
           const payload = {
             url: task.url,
             name: task.name,
@@ -3146,19 +3192,40 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
             folders,
             annotation: task.annotation,
             // 补 Referer / UA 是推送成功的关键（twimg 部分档位有防盗链），恒开
-            headers: eagle.buildDownloadHeaders(task.url)
+            headers: eagle.buildDownloadHeaders(task.url),
+            modificationTime: taskModificationTime
           };
+          let added = null;
           try {
-            await eagle.addFromURL(payload);
+            added = await eagle.addFromURL(payload);
           } catch (err) {
             // 签名/防盗链偶发失效时重试一次就能过；仍是失败才算真失败
             log.warn('push retry once', task, err);
             await sleep(250);
-            await eagle.addFromURL(payload);
+            added = await eagle.addFromURL(payload);
+          }
+          const addedId = added && added.data && (added.data.id || (added.data.data && added.data.data.id));
+          if (!silent) showToast(`正在推送到 Eagle：第 ${taskIndex + 1} 个已提交，等待入库后继续（已确认 ${saved}/${tasks.length}）...`, orderWaitMs);
+          const confirmed = await eagle.waitUntilIndexed(task, {
+            timeoutMs: orderWaitMs,
+            intervalMs: 900,
+            readyTimeoutMs: 15000,
+            expectedId: addedId,
+            modificationTime: taskModificationTime,
+            shouldStop: opts.shouldStop
+          });
+          if (!confirmed) {
+            unconfirmed += 1;
+            stopped = true;
+            const userStopped = typeof opts.shouldStop === 'function' && opts.shouldStop();
+            firstError = userStopped
+              ? `已停止：第 ${taskIndex + 1} 个媒体已提交但尚未确认入库`
+              : `第 ${taskIndex + 1} 个媒体等待 Eagle 入库超时（${Math.round(orderWaitMs / 1000)} 秒）；为保持顺序，已停止提交后续 ${tasks.length - taskIndex - 1} 个媒体`;
+            break;
           }
           saved += 1;
           committed.push(task);
-          // 刚推完就把这条 URL 的查重缓存清掉，否则同一件再推一次仍会入库
+          // 刚确认入库就把这条 URL 的查重缓存清掉，否则同一件再推一次仍会入库
           eagle.lookupCache.delete(eagle.normalizeUrl(task.website) || task.website);
         }
       } catch (err) {
@@ -3185,17 +3252,18 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       if (saved > 0) parts.push(`${saved} 成功`);
       if (skipped > 0) parts.push(`${skipped} 跳过`);
       if (failed > 0) parts.push(`${failed} 失败`);
-      if (failed > 0 && saved === 0) {
+      if (unconfirmed > 0) {
+        showToast(`⚠️ ${firstError}${saved > 0 ? `；已确认入库：${saved} 个` : ''}`, 10000);
+      } else if (failed > 0 && saved === 0) {
         showToast(`❌ 推送失败：${firstError || '未知原因'}`, 10000);
       } else if (failed > 0) {
         showToast(`⚠️ 已推送到 Eagle：${parts.join('，')}；失败原因：${firstError || '未知'}`, 10000);
       } else {
-        showToast(`✅ 已提交到 Eagle：${parts.join('，')}`, 2500);
+        showToast(`✅ Eagle 已确认入库：${parts.join('，')}`, 2500);
       }
     }
-    // 入库确认改到后台：Eagle 的下载与入库在它自己进程里排队，提交完就已经算交付，
-    // 再同步干等只会让界面卡住几十秒。确认结果以 toast 补发，不影响已提交的文件。
-    if (committed.length > 0 && opts.confirm !== false) {
+    // 直推每件已同步确认；这里的汇总确认只为兼容原来的成功提示（通常首轮就会通过）。
+    if (committed.length > 0 && opts.confirm !== false && unconfirmed === 0) {
       const pending = committed.slice();
       const pendingCount = pending.length;
       eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
@@ -3206,7 +3274,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         })
         .catch(() => {});
     }
-    return { ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks, stopped, processed, total: tasks.length };
+    return { ok: failed === 0 && unconfirmed === 0 && !stopped, saved, skipped, failed, unconfirmed, firstError, committed, doneTasks, stopped, processed, total: tasks.length };
   };
 
   const pushCurrentToEagle = async () => {

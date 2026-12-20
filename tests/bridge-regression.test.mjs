@@ -1520,10 +1520,23 @@ test('批量列表跳转：目标未渲染时按条目作者和推文 id 打开�
   assert.equal(env.api.resolveBatchJumpTarget({ id: '987654321', handle: '', tweet: { id: '987654321' } }).url, 'https://x.com/i/web/status/987654321');
 });
 
-test('批量列表跳转：目标未加载时在新标签页打开，原页面与已获取列表保持不变', () => {
+test('未加载推文打开方式：旧配置与非法值默认加载到目标，显式选择才使用新标签页', () => {
+  const legacy = loadUserscript({});
+  assert.equal(legacy.api.DEFAULT_CONFIG.jumpUnloadedMode, 'load');
+  assert.equal(legacy.api.config.jumpUnloadedMode, 'load');
+  assert.deepEqual(Array.from(legacy.api.JUMP_UNLOADED_OPTIONS, (entry) => entry.value), ['load', 'newTab']);
+  assert.equal(legacy.api.JUMP_UNLOADED_OPTIONS[0].label, '加载到目标再跳转（默认）');
+  assert.equal(legacy.api.JUMP_UNLOADED_OPTIONS[1].label, '在新标签页打开尚未加载的推文');
+  const chosen = loadUserscript({ jumpUnloadedMode: 'newTab' });
+  assert.equal(chosen.api.config.jumpUnloadedMode, 'newTab');
+  const invalid = loadUserscript({ jumpUnloadedMode: 'popup' });
+  assert.equal(invalid.api.config.jumpUnloadedMode, 'load');
+});
+
+test('批量列表跳转：未加载时选择新标签页模式，直接打开详情页，原页面与已获取列表保持不变', async () => {
   const opened = [];
   let toast = null;
-  const env = loadUserscript({}, {
+  const env = loadUserscript({ jumpUnloadedMode: 'newTab' }, {
     openInTab(url, options) {
       opened.push({ url, options });
       return { closed: false, close() {} };
@@ -1536,9 +1549,12 @@ test('批量列表跳转：目标未加载时在新标签页打开，原页面�
     clearTimeout() {}
   });
   env.sb.document.body = { appendChild() {} };
+  let scrolls = 0;
+  env.sb.window.scrollBy = () => { scrolls += 1; };
   const original = env.sb.location.href;
-  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
   assert.equal(opened.length, 1);
+  assert.equal(scrolls, 0, '新标签页模式对未加载目标不应先滚动时间线');
   assert.equal(opened[0].url, 'https://x.com/bob/status/987654321');
   assert.equal(opened[0].options.active, true, '新标签页应切到前台显示详情');
   assert.equal(env.sb.location.href, original, '打开新标签后不得改写原标签地址或重载列表');
@@ -1546,9 +1562,9 @@ test('批量列表跳转：目标未加载时在新标签页打开，原页面�
   assert.match(toast.textContent, /当前页面保持不变/);
 });
 
-test('批量列表跳转：新标签页被拦截时留在原页面并提示，不退回同标签打开', () => {
+test('批量列表跳转：新标签页模式被拦截时留在原页面并提示，不退回同标签打开', async () => {
   let toast = null;
-  const env = loadUserscript({}, {
+  const env = loadUserscript({ jumpUnloadedMode: 'newTab' }, {
     openInTab() { throw new Error('popup blocked'); },
     createElement() {
       toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
@@ -1559,16 +1575,16 @@ test('批量列表跳转：新标签页被拦截时留在原页面并提示，�
   });
   env.sb.document.body = { appendChild() {} };
   const original = env.sb.location.href;
-  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
   assert.equal(env.sb.location.href, original);
   assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('新标签页打开失败')));
   assert.match(toast.textContent, /未能打开新标签页/);
   assert.match(toast.textContent, /当前页面未离开/);
 });
 
-test('批量列表跳转：标签页接口返回 null 也按拦截处理，不改写原标签地址', () => {
+test('批量列表跳转：新标签页模式接口返回 null 也按拦截处理，不改写原标签地址', async () => {
   let toast = null;
-  const env = loadUserscript({}, {
+  const env = loadUserscript({ jumpUnloadedMode: 'newTab' }, {
     openInTab() { return null; },
     createElement() {
       toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
@@ -1579,7 +1595,7 @@ test('批量列表跳转：标签页接口返回 null 也按拦截处理，不�
   });
   env.sb.document.body = { appendChild() {} };
   const original = env.sb.location.href;
-  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
   assert.equal(env.sb.location.href, original);
   assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('拒绝了新标签页请求')));
   assert.match(toast.textContent, /未能打开新标签页/);
@@ -1635,4 +1651,187 @@ test('批量列表跳转：目标已在页面中时滚动高亮而不是打开�
   assert.equal(secondClassNames.has('x-eagle-jump-focus'), true);
   timers.at(-1).fn();
   assert.equal(secondClassNames.has('x-eagle-jump-focus'), false);
+});
+
+test('默认加载模式：沿时间线滚动直到目标推文真正出现，再高亮定位且不新开标签', async () => {
+  const classes = new Set();
+  let scrolledIntoView = false;
+  let opened = 0;
+  let toast = null;
+  let scrollCalls = 0;
+  let rendered = [];
+  const article = {
+    isConnected: true,
+    offsetWidth: 320,
+    querySelector(selector) {
+      if (selector !== 'time') return null;
+      return { closest: () => ({ getAttribute: () => '/bob/status/987654321' }) };
+    },
+    scrollIntoView() { scrolledIntoView = true; },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); }
+    }
+  };
+  const env = loadUserscript({}, {
+    queryAll: (selector) => selector === 'article[data-testid="tweet"]' ? rendered : [],
+    openInTab() { opened += 1; return { closed: false }; },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.document.body = { appendChild() {} };
+  env.sb.document.documentElement = { scrollHeight: 10000 };
+  env.sb.window.innerHeight = 1000;
+  env.sb.window.scrollY = 0;
+  env.sb.window.scrollBy = ({ top }) => {
+    scrollCalls += 1;
+    env.sb.window.scrollY += top;
+    if (scrollCalls === 3) rendered = [article];
+  };
+  // 只让脚本的 sleep（800/1000ms）立即完成；toast 与高亮定时器保留，方便断言。
+  env.sb.setTimeout = (fn, ms) => {
+    if (ms <= 1100) queueMicrotask(fn);
+    return 1;
+  };
+  env.sb.clearTimeout = () => {};
+  const original = env.sb.location.href;
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(scrollCalls, 3, '应持续向下滚动到第 3 次目标出现为止');
+  assert.equal(opened, 0, '加载到目标后不应打开新标签页');
+  assert.equal(scrolledIntoView, true, '目标渲染后应滚动到它所在位置');
+  assert.equal(classes.has('x-eagle-jump-focus'), true);
+  assert.match(toast.textContent, /已加载并定位到这条推文/);
+  assert.equal(env.sb.location.href, original, '整个加载过程不得改写当前标签页地址');
+});
+
+test('默认加载模式：到列表尽头仍未加载到目标时明确失败提示，留在原页面可重试', async () => {
+  let opened = 0;
+  let toast = null;
+  let scrollCalls = 0;
+  const env = loadUserscript({}, {
+    openInTab() { opened += 1; return { closed: false }; },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.document.body = { appendChild() {} };
+  env.sb.document.documentElement = { scrollHeight: 4000 };
+  env.sb.window.innerHeight = 1000;
+  env.sb.window.scrollY = 0;
+  env.sb.window.scrollBy = ({ top }) => {
+    scrollCalls += 1;
+    env.sb.window.scrollY = Math.min(3000, env.sb.window.scrollY + top);
+  };
+  env.sb.setTimeout = (fn, ms) => {
+    if (ms <= 1100) queueMicrotask(fn);
+    return 1;
+  };
+  env.sb.clearTimeout = () => {};
+  const original = env.sb.location.href;
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.ok(scrollCalls >= 4 && scrollCalls < 20, `到尽头后应在有限次滚动内停止，实际 ${scrollCalls}`);
+  assert.equal(opened, 0, '加载失败不得悄悄退回到新标签页打开');
+  assert.equal(env.sb.location.href, original);
+  assert.match(toast.textContent, /未能把目标推文加载到当前页面/);
+  assert.match(toast.textContent, /页面停止加载/);
+  assert.match(toast.textContent, /在新标签页打开尚未加载的推文/);
+  assert.match(toast.textContent, /当前页面未离开/);
+  const callsBeforeRetry = scrollCalls;
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.ok(scrollCalls > callsBeforeRetry, '失败后应复位定位状态，允许用户重试');
+  assert.equal(opened, 0);
+});
+
+test('跳转到未推送：默认模式持续加载到目标出现再定位，不打开新标签页', async () => {
+  const classes = new Set();
+  let scrolledIntoView = false;
+  let opened = 0;
+  let toast = null;
+  let scrollCalls = 0;
+  let rendered = [];
+  const targetArticle = {
+    isConnected: true,
+    offsetWidth: 320,
+    querySelector(selector) {
+      if (selector !== 'time') return null;
+      return { closest: () => ({ getAttribute: () => '/alice/status/987654321' }) };
+    },
+    scrollIntoView() { scrolledIntoView = true; },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); }
+    }
+  };
+  const env = loadUserscript({}, {
+    queryAll: (selector) => selector === 'article[data-testid="tweet"]' ? rendered : [],
+    openInTab() { opened += 1; return { closed: false }; },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.location.pathname = '/alice';
+  env.sb.location.href = 'https://x.com/alice';
+  env.sb.document.body = { appendChild() {} };
+  env.sb.document.documentElement = { scrollHeight: 10000 };
+  env.sb.window.innerHeight = 1000;
+  env.sb.window.scrollY = 0;
+  env.sb.window.scrollBy = ({ top }) => {
+    scrollCalls += 1;
+    env.sb.window.scrollY += top;
+    if (scrollCalls === 2) rendered = [targetArticle];
+  };
+  env.sb.setTimeout = (fn, ms) => {
+    if (ms <= 1100) queueMicrotask(fn);
+    return 1;
+  };
+  env.sb.clearTimeout = () => {};
+  const item = env.api.makeBatchItemFromTweet(makeTweet({ id: '987654321' }), { id: '987654321', fallbackHandle: 'alice' });
+  env.api.seedBatchForTest({ items: [item] });
+  await env.api.jumpToNextUnpushed();
+  assert.equal(scrollCalls, 2, '应持续滚动到第 2 次目标出现为止');
+  assert.equal(opened, 0, '加载成功后不应打开新标签页');
+  assert.equal(scrolledIntoView, true);
+  assert.equal(classes.has('x-eagle-jump-focus'), true);
+  assert.match(toast.textContent, /已定位到下一条未推送推文/);
+  assert.equal(env.sb.location.href, 'https://x.com/alice');
+});
+
+test('跳转到未推送：设置选择新标签页模式时，未加载目标直接新开且不滚动原列表', async () => {
+  const opened = [];
+  let toast = null;
+  let scrollCalls = 0;
+  const env = loadUserscript({ jumpUnloadedMode: 'newTab' }, {
+    openInTab(url, options) {
+      opened.push({ url, options });
+      return { closed: false };
+    },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.location.pathname = '/alice';
+  env.sb.location.href = 'https://x.com/alice';
+  env.sb.document.body = { appendChild() {} };
+  env.sb.window.scrollBy = () => { scrollCalls += 1; };
+  const item = env.api.makeBatchItemFromTweet(makeTweet({ id: '987654321' }), { id: '987654321', fallbackHandle: 'alice' });
+  env.api.seedBatchForTest({ items: [item] });
+  await env.api.jumpToNextUnpushed();
+  assert.equal(scrollCalls, 0, '新标签页模式不应先滚动加载未找到的目标');
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'https://x.com/alice/status/987654321');
+  assert.match(toast.textContent, /已在新标签页打开/);
+  assert.equal(env.sb.location.href, 'https://x.com/alice');
 });

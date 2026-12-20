@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.10.2
+// @version      1.11.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -85,6 +85,8 @@
     jumpSkipImages: false,
     jumpSkipVideos: false,
     jumpNoUp: false,
+    // 未加载到当前页面的推文：load=滚动加载到目标再定位（默认）；newTab=在新标签页打开并保留当前列表。
+    jumpUnloadedMode: 'load',
     enableShortcuts: true,
     shortcutPush: 's',
     filenameFields: ['发布时间', '作者昵称', '作品标题', '作品ID'],
@@ -99,6 +101,8 @@
   delete config.inlinePush;
   // 旧配置没有该字段时沿用新默认开启；只有明确关闭过才保留关闭。
   config.prefetchImages = config.prefetchImages !== false;
+  // 旧配置没有该字段或值无效时沿用新的默认模式，避免升级后悄悄改成新标签页行为。
+  config.jumpUnloadedMode = config.jumpUnloadedMode === 'newTab' ? 'newTab' : 'load';
   const normalizeBridgeTimeoutSeconds = (value) => {
     if (value === null || value === undefined || typeof value === 'boolean') return DEFAULT_CONFIG.bridgeTimeoutSeconds;
     if (typeof value === 'string' && !value.trim()) return DEFAULT_CONFIG.bridgeTimeoutSeconds;
@@ -2584,6 +2588,23 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     addHint('「浏览器并发预取图片」默认开启：最多同时预取 4 张原图，仍按推文和媒体顺序逐张交给 Eagle 入库；某张预取失败会自动回退 Eagle 原下载。关闭后恢复由 Eagle 逐张下载。');
 
     activePage = pageBatch;
+    const jumpUnloadedSelect = document.createElement('select');
+    jumpUnloadedSelect.className = 'x-eagle-input';
+    JUMP_UNLOADED_OPTIONS.forEach((optionInfo) => {
+      const option = document.createElement('option');
+      option.value = optionInfo.value;
+      option.textContent = optionInfo.label;
+      if (config.jumpUnloadedMode === optionInfo.value) option.selected = true;
+      jumpUnloadedSelect.appendChild(option);
+    });
+    jumpUnloadedSelect.addEventListener('change', () => {
+      config.jumpUnloadedMode = jumpUnloadedSelect.value === 'newTab' ? 'newTab' : 'load';
+      saveConfig();
+      updateBatchFooter();
+    });
+    addField('未在当前页面加载的推文', jumpUnloadedSelect);
+    addHint('「加载到目标再跳转」（默认）：自动沿时间线滚动，等目标推文真正出现后再高亮定位，不打开详情页；若到达尽头或页面停止加载仍找不到目标，会提示失败并留在原页面。「在新标签页打开尚未加载的推文」：直接打开目标详情页，保留当前列表。已加载在页面中的推文始终直接滚动高亮。');
+
     const batchChecks = document.createElement('div');
     batchChecks.className = 'x-eagle-checks';
     batchChecks.appendChild(makeCheck('开启批量推送（时间线勾选圆点、推送已选中按钮、批量推送页签）', config.batchPush !== false, (value) => {
@@ -3961,6 +3982,12 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     { value: 'scroll', label: '页面滚动（稳定）' },
     { value: 'api', label: '快速 API（实验）' }
   ];
+  const JUMP_UNLOADED_OPTIONS = [
+    { value: 'load', label: '加载到目标再跳转（默认）' },
+    { value: 'newTab', label: '在新标签页打开尚未加载的推文' }
+  ];
+  const JUMP_LOAD_MAX_STEPS = 240;
+  const jumpOpensNewTab = () => config.jumpUnloadedMode === 'newTab';
   const scopeToLimit = (scope) => {
     if (scope === 'authorAll') return BATCH_POOL_MAX;
     const match = String(scope || '').match(/^recent(\d+)$/);
@@ -4889,17 +4916,62 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return { all, unpushed, candidates, chosen, anchorIndex };
   };
 
-  const scrollAndFindJumpArticle = async (item, direction, maxSteps) => {
-    const id = String(item?.id || '');
-    const step = Math.max(320, Math.round(window.innerHeight * 0.85));
-    for (let i = 0; i < maxSteps; i += 1) {
-      const found = findRenderedArticle(id);
-      if (found) return found;
-      if (item.article && item.article.isConnected) return item.article;
-      window.scrollBy({ top: direction * step, left: 0, behavior: 'auto' });
-      await sleep(i === 0 ? 800 : 1000);
+  const getJumpScrollState = () => {
+    const y = Number(window.scrollY ?? window.pageYOffset ?? 0);
+    let height = 0;
+    try {
+      height = Math.max(Number(document.documentElement?.scrollHeight) || 0, Number(document.body?.scrollHeight) || 0);
+    } catch (err) { /* noop */ }
+    return { y: Number.isFinite(y) ? y : 0, height: Number.isFinite(height) ? height : 0 };
+  };
+
+  const findConnectedJumpArticle = (id, item) => {
+    const found = findRenderedArticle(id);
+    if (found) return found;
+    if (item?.article && item.article.isConnected && readStatusLink(item.article).id === id) return item.article;
+    return null;
+  };
+
+  const getBatchJumpDirection = (item, anchorIndexOverride) => {
+    const list = batchAllItems.length ? batchAllItems : batchItems;
+    const targetIndex = list.findIndex((entry) => entry.id === item.id);
+    let anchorIndex = Number.isInteger(anchorIndexOverride) ? anchorIndexOverride : -1;
+    if (anchorIndex < 0) {
+      const viewportId = getViewportTweetId();
+      anchorIndex = viewportId ? list.findIndex((entry) => entry.id === viewportId) : -1;
     }
-    return findRenderedArticle(id) || null;
+    if (anchorIndex < 0 && batchJumpCursorId) anchorIndex = list.findIndex((entry) => entry.id === batchJumpCursorId);
+    return targetIndex >= 0 && anchorIndex >= 0 && targetIndex < anchorIndex ? -1 : 1;
+  };
+
+  // 沿时间线持续滚动直到目标真正渲染。以连续“位置不再移动且内容不再增长”判停，避免在列表尽头空转。
+  const scrollAndFindJumpArticle = async (item, direction, maxSteps = JUMP_LOAD_MAX_STEPS, onProgress) => {
+    const id = String(item?.id || '');
+    if (!id) return null;
+    const dir = direction < 0 ? -1 : 1;
+    const step = Math.max(320, Math.round((Number(window.innerHeight) || 800) * 0.85));
+    const limit = Math.max(1, Number(maxSteps) || JUMP_LOAD_MAX_STEPS);
+    const startHref = location.href;
+    let stagnant = 0;
+    for (let i = 0; i < limit; i += 1) {
+      const found = findConnectedJumpArticle(id, item);
+      if (found) return found;
+      if (location.href !== startHref) return null;
+      const before = getJumpScrollState();
+      window.scrollBy({ top: dir * step, left: 0, behavior: 'auto' });
+      await sleep(i === 0 ? 800 : 1000);
+      if (location.href !== startHref) return null;
+      const after = getJumpScrollState();
+      const moved = Math.abs(after.y - before.y) > 1;
+      const grew = after.height > before.height + 1;
+      stagnant = moved || grew ? 0 : stagnant + 1;
+      if (typeof onProgress === 'function') {
+        try { onProgress(i + 1); } catch (err) { /* noop */ }
+      }
+      // X 加载新一屏可能稍慢；连续约 5 秒位置和高度都没变化，视为尽头或停止加载。
+      if (stagnant >= 5) break;
+    }
+    return findConnectedJumpArticle(id, item);
   };
 
   const revealJumpArticle = (article) => {
@@ -4928,8 +5000,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
   const resolveBatchJumpTarget = (item) => {
     const targetId = String(item?.id || '');
     if (!targetId) return null;
-    const article = findRenderedArticle(targetId)
-      || (item.article && item.article.isConnected ? item.article : null);
+    const article = findConnectedJumpArticle(targetId, item);
     if (article) return { article, url: '' };
     const url = buildItemPermalink(item);
     return url ? { article: null, url } : null;
@@ -4961,7 +5032,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
   };
 
-  const jumpToBatchItem = (item) => {
+  const jumpToBatchItem = async (item) => {
     if (batchBusy) return;
     if (batchJumping) {
       showToast('正在定位，请稍候', 2000);
@@ -4975,6 +5046,31 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     if (target.article) {
       revealJumpArticle(target.article);
       showToast('已定位到这条推文', 2200);
+      return;
+    }
+    if (!jumpOpensNewTab()) {
+      batchJumping = true;
+      const startHref = location.href;
+      showToast('正在把目标推文加载到当前页面，请稍候...', 30000);
+      try {
+        const loadDirection = getBatchJumpDirection(item);
+        const article = await scrollAndFindJumpArticle(item, loadDirection, JUMP_LOAD_MAX_STEPS, (loadedSteps) => {
+          if (loadedSteps === 1 || loadedSteps % 8 === 0) {
+            showToast(`正在加载目标推文（已向${loadDirection < 0 ? '上' : '下'}滚动 ${loadedSteps} 次）...`, 30000);
+          }
+        });
+        if (article) {
+          revealJumpArticle(article);
+          showToast('已加载并定位到这条推文', 2400);
+        } else if (location.href === startHref) {
+          showToast('未能把目标推文加载到当前页面：已到列表尽头或页面停止加载。当前页面未离开，可在设置里改用「在新标签页打开尚未加载的推文」', 5500);
+        }
+      } catch (err) {
+        log.warn('加载目标推文失败', { id: item?.id, message: String((err && err.message) || err) });
+        if (location.href === startHref) showToast('加载目标推文失败，请刷新页面后重试；当前页面未离开', 3500);
+      } finally {
+        batchJumping = false;
+      }
       return;
     }
     if (openTweetInNewTab(target.url)) {
@@ -4997,7 +5093,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     batchJumping = true;
     if (batchJumpBtnEl) {
       batchJumpBtnEl.disabled = true;
-      batchJumpBtnEl.textContent = '定位中...';
+      batchJumpBtnEl.textContent = jumpOpensNewTab() ? '定位中...' : '加载目标中...';
     }
     try {
       let target = collectJumpTarget();
@@ -5027,17 +5123,34 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       batchJumpCursorId = chosen.id;
       batchJumpHistory.push(chosen.id);
       if (batchJumpHistory.length > 50) batchJumpHistory.shift();
-      let article = findRenderedArticle(chosen.id)
-        || (chosen.article && chosen.article.isConnected ? chosen.article : null);
+      let article = findConnectedJumpArticle(chosen.id, chosen);
       if (!article) {
         const chosenIndex = all.findIndex((item) => item.id === chosen.id);
         const direction = anchorIndex >= 0 && chosenIndex >= 0 && chosenIndex < anchorIndex ? -1 : 1;
-        // 目标已在列表里但当前时间线没渲染：先尝试滚动让 X 把它加载出来，找不到再去详情页。
-        article = await scrollAndFindJumpArticle(chosen, direction, 8);
+        if (!jumpOpensNewTab()) {
+          // 默认：持续滚动让 X 将目标推文渲染出来，找到后只定位高亮；失败不离开当前列表。
+          const startHref = location.href;
+          showToast('正在把目标推文加载到当前页面，请稍候...', 30000);
+          article = await scrollAndFindJumpArticle(chosen, direction, JUMP_LOAD_MAX_STEPS, (loadedSteps) => {
+            if (loadedSteps === 1 || loadedSteps % 8 === 0) {
+              showToast(`正在加载目标推文（已向${direction < 0 ? '上' : '下'}滚动 ${loadedSteps} 次）...`, 30000);
+            }
+          });
+          if (!article) {
+            if (location.href === startHref) {
+              showToast('未能把目标推文加载到当前页面：已到列表尽头或页面停止加载。当前列表保持不变，可在设置里改用「在新标签页打开尚未加载的推文」', 5500);
+            }
+            return;
+          }
+        }
       }
-      console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 候选=${candidates.length} 跳过图片=${config.jumpSkipImages === true} 跳过视频=${config.jumpSkipVideos === true} 不向上=${config.jumpNoUp === true}`);
+      console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 候选=${candidates.length} 跳过图片=${config.jumpSkipImages === true} 跳过视频=${config.jumpSkipVideos === true} 不向上=${config.jumpNoUp === true} 打开方式=${config.jumpUnloadedMode}`);
       if (revealJumpArticle(article)) {
         showToast(`已定位到下一条未推送推文（共 ${candidates.length} 条未推送）`, 2200);
+        return;
+      }
+      if (!jumpOpensNewTab()) {
+        showToast('目标推文已加载，但未能滚动到它的位置，请重试', 3000);
         return;
       }
       const url = buildItemPermalink(chosen);
@@ -5090,13 +5203,13 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       const canLoadMore = batchScope === 'current';
       if (batchJumping) {
         batchJumpBtnEl.disabled = true;
-        batchJumpBtnEl.textContent = '定位中...';
+        batchJumpBtnEl.textContent = jumpOpensNewTab() ? '定位中...' : '加载目标中...';
       } else {
         batchJumpBtnEl.textContent = '跳转到未推送';
         batchJumpBtnEl.disabled = batchBusy || batchLoading || (batchUnpushedCount === 0 && !canLoadMore);
       }
       batchJumpBtnEl.title = batchJumping
-        ? '正在定位下一条未推送推文...'
+        ? (jumpOpensNewTab() ? '正在定位下一条未推送推文...' : '正在把目标推文加载到当前页面并定位...')
         : batchUnpushedCount > 0
           ? `在作者主页定位到下一条未推送的推文（当前 ${batchUnpushedCount} 条符合跳转条件）`
           : canLoadMore
@@ -5105,6 +5218,9 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
     if (cardEl) {
       cardEl.querySelectorAll('.x-eagle-batch-row-btn').forEach((btn) => { btn.disabled = batchBusy; });
+      cardEl.querySelectorAll('.x-eagle-batch-jump-btn').forEach((btn) => {
+        btn.title = `跳转到这条推文（已加载则滚动定位；未加载时${jumpOpensNewTab() ? '在新标签页打开' : '先加载到目标再定位'}）`;
+      });
       cardEl.querySelectorAll('.x-eagle-batch-check').forEach((el) => { el.disabled = batchBusy; });
     }
   };
@@ -5563,7 +5679,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       const jumpRowBtn = makeButton('跳转', 'x-eagle-batch-row-btn x-eagle-batch-jump-btn', () => {
         jumpToBatchItem(item);
       });
-      jumpRowBtn.title = '跳转到这条推文（已加载则滚动定位，未加载则在新标签页打开，保留当前列表）';
+      jumpRowBtn.title = `跳转到这条推文（已加载则滚动定位；未加载时${jumpOpensNewTab() ? '在新标签页打开' : '先加载到目标再定位'}）`;
       jumpRowBtn.disabled = batchBusy;
       row.appendChild(jumpRowBtn);
       const rowBtn = makeButton('推送', 'x-eagle-batch-row-btn', () => {
@@ -6442,14 +6558,21 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     log.info('X 推送eagle 已加载', location.href);
   };
 
-  // 仅在自动化测试显式打开开关时暴露只读可调用的回归入口；正式运行不挂全局。
+  // 仅在自动化测试显式打开开关时暴露回归入口；正式运行不挂全局。
   if (typeof globalThis !== 'undefined' && globalThis.__X_EAGLE_BRIDGE_TEST__ === true) {
     globalThis.__xEagleBridgeTest = {
-      config, DEFAULT_CONFIG, eagle, bridge, pushTweet, openSettings,
+      config, DEFAULT_CONFIG, JUMP_UNLOADED_OPTIONS, eagle, bridge, pushTweet, openSettings,
       buildBridgeTaskPayload, validateBridgeTaskUrl, getBridgeTaskProgress,
       formatBridgeTaskProgress, formatBridgeError, normalizeBridgeTimeoutSeconds,
       isPrefetchableImageTask, arrayBufferToBase64, createImagePrefetchSession,
-      jumpToBatchItem, resolveBatchJumpTarget, revealJumpArticle
+      jumpToBatchItem, jumpToNextUnpushed, resolveBatchJumpTarget, revealJumpArticle, scrollAndFindJumpArticle,
+      makeBatchItemFromTweet,
+      seedBatchForTest({ items = [], cursorId = '' } = {}) {
+        batchScope = 'authorAll';
+        batchPool.clear();
+        for (const item of items) batchPool.set(item.id, item);
+        batchJumpCursorId = cursorId;
+      }
     };
   }
 

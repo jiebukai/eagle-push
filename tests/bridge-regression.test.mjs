@@ -135,12 +135,13 @@ function loadUserscript(seed = {}, hooks = {}) {
   };
   const document = {
     readyState: 'loading',
-    body: null,
+    body: hooks.body || null,
     addEventListener() {},
     removeEventListener() {},
     querySelector() { return null; },
     querySelectorAll(selector) { return hooks.queryAll ? hooks.queryAll(selector) : []; },
-    getElementById() { return null; }
+    getElementById() { return null; },
+    createElement(tag) { return hooks.createElement ? hooks.createElement(tag) : undefined; }
   };
   const context = {
     window: pageWindow,
@@ -154,6 +155,7 @@ function loadUserscript(seed = {}, hooks = {}) {
     URLSearchParams,
     setTimeout: timerSet,
     clearTimeout: timerClear,
+    requestAnimationFrame: hooks.requestAnimationFrame || ((callback) => callback()),
     setInterval,
     clearInterval,
     Date: FakeDate,
@@ -163,6 +165,10 @@ function loadUserscript(seed = {}, hooks = {}) {
       return kv.has(key) ? kv.get(key) : fallback;
     },
     GM_setValue(key, value) { kv.set(key, value); },
+    GM_openInTab(url, options) {
+      if (hooks.openInTab) return hooks.openInTab(url, options);
+      return { closed: false, close() {} };
+    },
     GM_xmlhttpRequest: hooks.xhr || xmlHttpRequestViaFetch,
     GM_registerMenuCommand() {},
     btoa: globalThis.btoa,
@@ -1512,6 +1518,72 @@ test('批量列表跳转：目标未渲染时按条目作者和推文 id 打开�
   assert.equal(target.article, null);
   assert.equal(env.sb.location.href, original, '解析目标本身不应触发页面跳转');
   assert.equal(env.api.resolveBatchJumpTarget({ id: '987654321', handle: '', tweet: { id: '987654321' } }).url, 'https://x.com/i/web/status/987654321');
+});
+
+test('批量列表跳转：目标未加载时在新标签页打开，原页面与已获取列表保持不变', () => {
+  const opened = [];
+  let toast = null;
+  const env = loadUserscript({}, {
+    openInTab(url, options) {
+      opened.push({ url, options });
+      return { closed: false, close() {} };
+    },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.document.body = { appendChild() {} };
+  const original = env.sb.location.href;
+  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'https://x.com/bob/status/987654321');
+  assert.equal(opened[0].options.active, true, '新标签页应切到前台显示详情');
+  assert.equal(env.sb.location.href, original, '打开新标签后不得改写原标签地址或重载列表');
+  assert.match(toast.textContent, /已在新标签页打开/);
+  assert.match(toast.textContent, /当前页面保持不变/);
+});
+
+test('批量列表跳转：新标签页被拦截时留在原页面并提示，不退回同标签打开', () => {
+  let toast = null;
+  const env = loadUserscript({}, {
+    openInTab() { throw new Error('popup blocked'); },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.document.body = { appendChild() {} };
+  const original = env.sb.location.href;
+  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(env.sb.location.href, original);
+  assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('新标签页打开失败')));
+  assert.match(toast.textContent, /未能打开新标签页/);
+  assert.match(toast.textContent, /当前页面未离开/);
+});
+
+test('批量列表跳转：标签页接口返回 null 也按拦截处理，不改写原标签地址', () => {
+  let toast = null;
+  const env = loadUserscript({}, {
+    openInTab() { return null; },
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  env.sb.document.body = { appendChild() {} };
+  const original = env.sb.location.href;
+  env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(env.sb.location.href, original);
+  assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('拒绝了新标签页请求')));
+  assert.match(toast.textContent, /未能打开新标签页/);
+  assert.match(toast.textContent, /当前页面未离开/);
 });
 
 test('批量列表跳转：目标已在页面中时滚动高亮而不是打开详情页', () => {

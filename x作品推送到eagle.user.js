@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.10.1
+// @version      1.10.2
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -10,6 +10,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @grant        GM_registerMenuCommand
 // @connect      localhost
@@ -4934,6 +4935,32 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return url ? { article: null, url } : null;
   };
 
+  // 未加载的推文只在新标签页打开：绝不改写当前地址，保留已获取的列表、筛选与记录状态。
+  const openTweetInNewTab = (url) => {
+    try {
+      if (typeof GM_openInTab === 'function') {
+        const opened = GM_openInTab(url, { active: true });
+        if (opened === null || opened === false) {
+          log.warn('新标签页打开失败：浏览器拒绝了新标签页请求，当前页面保持不动', { url });
+          return false;
+        }
+        return true;
+      }
+      if (typeof window.open === 'function') {
+        const opened = window.open(url, '_blank');
+        if (opened) {
+          try { opened.opener = null; } catch (err) { /* noop */ }
+          return true;
+        }
+      }
+      log.warn('新标签页打开失败：浏览器未提供可用的新标签页接口，当前页面保持不动', { url });
+      return false;
+    } catch (err) {
+      log.warn('新标签页打开失败，当前页面保持不动', { url, message: String((err && err.message) || err) });
+      return false;
+    }
+  };
+
   const jumpToBatchItem = (item) => {
     if (batchBusy) return;
     if (batchJumping) {
@@ -4950,8 +4977,11 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       showToast('已定位到这条推文', 2200);
       return;
     }
-    showToast('该推文未在当前时间线加载，正在跳转到它的详情页', 3000);
-    window.location.href = target.url;
+    if (openTweetInNewTab(target.url)) {
+      showToast('这条推文未在当前时间线加载，已在新标签页打开；当前页面保持不变', 3000);
+    } else {
+      showToast('未能打开新标签页：请允许打开新标签页后重试，当前页面未离开', 3500);
+    }
   };
 
   const jumpToNextUnpushed = async () => {
@@ -5012,9 +5042,11 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       }
       const url = buildItemPermalink(chosen);
       if (url) {
-        showToast('该推文未在当前时间线加载，正在跳转到它的详情页', 3000);
-        // 同标签跳转，避免浏览器拦截 window.open 后「点了没反应」。
-        window.location.href = url;
+        if (openTweetInNewTab(url)) {
+          showToast('该推文未在当前时间线加载，已在新标签页打开；当前列表保持不变', 3000);
+        } else {
+          showToast('未能打开新标签页：请允许打开新标签页后重试，当前页面未离开', 3500);
+        }
       } else {
         showToast('没找到这条推文在页面上的位置，请滚动页面后重试', 3000);
       }
@@ -5531,7 +5563,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       const jumpRowBtn = makeButton('跳转', 'x-eagle-batch-row-btn x-eagle-batch-jump-btn', () => {
         jumpToBatchItem(item);
       });
-      jumpRowBtn.title = '跳转到这条推文（页面中已加载则滚动定位，否则打开详情页）';
+      jumpRowBtn.title = '跳转到这条推文（已加载则滚动定位，未加载则在新标签页打开，保留当前列表）';
       jumpRowBtn.disabled = batchBusy;
       row.appendChild(jumpRowBtn);
       const rowBtn = makeButton('推送', 'x-eagle-batch-row-btn', () => {

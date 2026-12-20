@@ -1749,6 +1749,76 @@ test('默认加载模式：到列表尽头仍未加载到目标时明确失败�
   assert.equal(opened, 0);
 });
 
+test('默认加载模式：逐帧小步滚动，滑到边界后等新内容追加并可立即继续', async () => {
+  const classes = new Set();
+  let scrolledIntoView = false;
+  let scrolledIntoViewTimes = 0;
+  let toast = null;
+  const scrollTops = [];
+  let rendered = [];
+  let boundaryPolls = 0;
+  let callsAtGrowth = 0;
+  let boundaryDone = false;
+  const waits = [];
+  const article = {
+    isConnected: true,
+    offsetWidth: 320,
+    querySelector(selector) {
+      if (selector !== 'time') return null;
+      return { closest: () => ({ getAttribute: () => '/bob/status/987654321' }) };
+    },
+    scrollIntoView() { scrolledIntoView = true; scrolledIntoViewTimes += 1; },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); }
+    }
+  };
+  const env = loadUserscript({}, {
+    queryAll: (selector) => selector === 'article[data-testid="tweet"]' ? rendered : [],
+    createElement() {
+      toast = { className: '', textContent: '', classList: { add() {}, remove() {} } };
+      return toast;
+    },
+    setTimeout: () => 0,
+    clearTimeout() {}
+  });
+  const docEl = env.sb.document.documentElement = { scrollHeight: 5000 };
+  env.sb.document.body = { appendChild() {} };
+  env.sb.window.innerHeight = 1000;
+  env.sb.window.scrollY = 0;
+  env.sb.window.scrollBy = ({ top }) => {
+    scrollTops.push(top);
+    env.sb.window.scrollY = Math.max(0, Math.min(docEl.scrollHeight - env.sb.window.innerHeight, env.sb.window.scrollY + top));
+    if (!boundaryDone) callsAtGrowth = scrollTops.length;
+    if (env.sb.window.scrollY >= 6100) rendered = [article];
+  };
+  env.sb.setTimeout = (fn, ms) => {
+    waits.push(ms);
+    if (ms === 120) {
+      boundaryPolls += 1;
+      // 模拟 X 在到达底部后的网络往返：约 360ms 后才追加下一段内容。
+      if (boundaryPolls === 3) {
+        callsAtGrowth = scrollTops.length;
+        docEl.scrollHeight += 5000;
+        boundaryDone = true;
+      }
+    }
+    if (ms <= 1100) queueMicrotask(fn);
+    return 1;
+  };
+  env.sb.clearTimeout = () => {};
+  await env.api.jumpToBatchItem({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(boundaryPolls, 3, '应先滑到边界，再等待新增内容，而不是每帧空滚');
+  assert.equal(scrollTops.length > callsAtGrowth, true, '新内容追加后应继续滚动');
+  assert.ok(scrollTops.every((top) => top > 0 && top < env.sb.window.innerHeight), '应逐帧小步滚动，不整屏瞬跳');
+  assert.equal(waits.filter((ms) => ms === 120).length, 3, '边界等待应按短间隔轮询，新增内容就绪后立即恢复');
+  assert.equal(waits.some((ms) => ms === 800 || ms === 1000), false, '正常滚动不应再每屏固定等待 0.8～1 秒');
+  assert.equal(scrolledIntoView, true, '目标滑入后应滚到视口中央');
+  assert.equal(scrolledIntoViewTimes, 1, '找到目标后应停止逐帧推进，只做一次最终定位');
+  assert.equal(classes.has('x-eagle-jump-focus'), true);
+  assert.match(toast.textContent, /已加载并定位到这条推文/);
+});
+
 test('跳转到未推送：默认模式持续加载到目标出现再定位，不打开新标签页', async () => {
   const classes = new Set();
   let scrolledIntoView = false;

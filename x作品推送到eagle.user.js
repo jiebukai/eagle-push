@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.11.0
+// @version      1.11.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -3987,6 +3987,13 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     { value: 'newTab', label: '在新标签页打开尚未加载的推文' }
   ];
   const JUMP_LOAD_MAX_STEPS = 240;
+  // 每屏拆成数帧滚动：逐帧小步前进比每秒跳一屏更快、更连贯，也不会跨过虚拟列表里的目标。
+  const JUMP_LOAD_FRAMES_PER_STEP = 4;
+  const JUMP_LOAD_FRAME_FALLBACK_MS = 16;
+  const JUMP_LOAD_PROGRESS_EVERY_STEPS = 16;
+  // 到列表边界后不空转：等 X 追加新内容，若这段时间目标出现或页面恢复增长就马上继续。
+  const JUMP_LOAD_STALL_POLL_MS = 120;
+  const JUMP_LOAD_STALL_MAX_MS = 3000;
   const jumpOpensNewTab = () => config.jumpUnloadedMode === 'newTab';
   const scopeToLimit = (scope) => {
     if (scope === 'authorAll') return BATCH_POOL_MAX;
@@ -4944,32 +4951,68 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return targetIndex >= 0 && anchorIndex >= 0 && targetIndex < anchorIndex ? -1 : 1;
   };
 
-  // 沿时间线持续滚动直到目标真正渲染。以连续“位置不再移动且内容不再增长”判停，避免在列表尽头空转。
+  const waitForJumpFrame = () => new Promise((resolve) => {
+    const raf = typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+    if (raf) {
+      raf(() => resolve());
+      return;
+    }
+    setTimeout(resolve, JUMP_LOAD_FRAME_FALLBACK_MS);
+  });
+
+  // 沿时间线逐帧连续滚动，每帧都检查目标是否已渲染。
+  // 列表内部有内容时不等网络；滑到边界后才等待 X 追加新内容，出现增长立刻继续。
   const scrollAndFindJumpArticle = async (item, direction, maxSteps = JUMP_LOAD_MAX_STEPS, onProgress) => {
     const id = String(item?.id || '');
     if (!id) return null;
     const dir = direction < 0 ? -1 : 1;
-    const step = Math.max(320, Math.round((Number(window.innerHeight) || 800) * 0.85));
+    const step = Math.max(320, Math.round((Number(window.innerHeight) || 800) * 0.9));
+    const frameStep = Math.max(48, Math.round(step / JUMP_LOAD_FRAMES_PER_STEP));
     const limit = Math.max(1, Number(maxSteps) || JUMP_LOAD_MAX_STEPS);
+    const frameBudget = limit * JUMP_LOAD_FRAMES_PER_STEP;
     const startHref = location.href;
-    let stagnant = 0;
-    for (let i = 0; i < limit; i += 1) {
+    let completed = 0;
+    let reportedSteps = 0;
+    while (completed < frameBudget) {
       const found = findConnectedJumpArticle(id, item);
       if (found) return found;
       if (location.href !== startHref) return null;
       const before = getJumpScrollState();
-      window.scrollBy({ top: dir * step, left: 0, behavior: 'auto' });
-      await sleep(i === 0 ? 800 : 1000);
+      window.scrollBy({ top: dir * frameStep, left: 0, behavior: 'auto' });
+      await waitForJumpFrame();
       if (location.href !== startHref) return null;
+      completed += 1;
+      const rendered = findConnectedJumpArticle(id, item);
+      if (rendered) return rendered;
       const after = getJumpScrollState();
       const moved = Math.abs(after.y - before.y) > 1;
       const grew = after.height > before.height + 1;
-      stagnant = moved || grew ? 0 : stagnant + 1;
-      if (typeof onProgress === 'function') {
-        try { onProgress(i + 1); } catch (err) { /* noop */ }
+      const screens = Math.floor(completed / JUMP_LOAD_FRAMES_PER_STEP);
+      if (screens > reportedSteps) {
+        reportedSteps = screens;
+        if (typeof onProgress === 'function') {
+          try { onProgress(screens); } catch (err) { /* noop */ }
+        }
       }
-      // X 加载新一屏可能稍慢；连续约 5 秒位置和高度都没变化，视为尽头或停止加载。
-      if (stagnant >= 5) break;
+      if (moved || grew) continue;
+      // 已到当前内容的边界。等待期间持续检查目标与页面增长，最多等 3 秒，避免死等或过早判失败。
+      let waited = 0;
+      let resumed = false;
+      while (waited < JUMP_LOAD_STALL_MAX_MS) {
+        await sleep(JUMP_LOAD_STALL_POLL_MS);
+        waited += JUMP_LOAD_STALL_POLL_MS;
+        if (location.href !== startHref) return null;
+        const appeared = findConnectedJumpArticle(id, item);
+        if (appeared) return appeared;
+        const state = getJumpScrollState();
+        if (Math.abs(state.y - after.y) > 1 || state.height > after.height + 1) {
+          resumed = true;
+          break;
+        }
+      }
+      if (!resumed) break;
     }
     return findConnectedJumpArticle(id, item);
   };
@@ -5006,7 +5049,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return url ? { article: null, url } : null;
   };
 
-  // 未加载的推文只在新标签页打开：绝不改写当前地址，保留已获取的列表、筛选与记录状态。
+  // 显式选择新标签页模式时使用：不改写当前地址，保留已获取的列表、筛选与记录状态。
   const openTweetInNewTab = (url) => {
     try {
       if (typeof GM_openInTab === 'function') {
@@ -5055,7 +5098,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       try {
         const loadDirection = getBatchJumpDirection(item);
         const article = await scrollAndFindJumpArticle(item, loadDirection, JUMP_LOAD_MAX_STEPS, (loadedSteps) => {
-          if (loadedSteps === 1 || loadedSteps % 8 === 0) {
+          if (loadedSteps === 1 || loadedSteps % JUMP_LOAD_PROGRESS_EVERY_STEPS === 0) {
             showToast(`正在加载目标推文（已向${loadDirection < 0 ? '上' : '下'}滚动 ${loadedSteps} 次）...`, 30000);
           }
         });
@@ -5132,7 +5175,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
           const startHref = location.href;
           showToast('正在把目标推文加载到当前页面，请稍候...', 30000);
           article = await scrollAndFindJumpArticle(chosen, direction, JUMP_LOAD_MAX_STEPS, (loadedSteps) => {
-            if (loadedSteps === 1 || loadedSteps % 8 === 0) {
+            if (loadedSteps === 1 || loadedSteps % JUMP_LOAD_PROGRESS_EVERY_STEPS === 0) {
               showToast(`正在加载目标推文（已向${direction < 0 ? '上' : '下'}滚动 ${loadedSteps} 次）...`, 30000);
             }
           });

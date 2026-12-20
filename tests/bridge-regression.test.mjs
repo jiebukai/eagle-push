@@ -99,6 +99,8 @@ function loadUserscript(seed = {}, hooks = {}) {
   const effectiveSeed = Object.prototype.hasOwnProperty.call(seed, 'prefetchImages')
     ? seed
     : Object.assign({ prefetchImages: false }, seed);
+  const timerSet = hooks.setTimeout || setTimeout;
+  const timerClear = hooks.clearTimeout || clearTimeout;
   let configKey = null;
   const kv = new Map();
   const logs = [];
@@ -119,8 +121,8 @@ function loadUserscript(seed = {}, hooks = {}) {
     navigator: { userAgent: 'BridgeRegressionTest/1.0' },
     addEventListener() {},
     removeEventListener() {},
-    setTimeout,
-    clearTimeout,
+    setTimeout: timerSet,
+    clearTimeout: timerClear,
     // fetch / XMLHttpRequest 故意留空：安装网络 hook 时应直接跳过，不影响脚本主体。
     console: fakeConsole
   };
@@ -130,7 +132,7 @@ function loadUserscript(seed = {}, hooks = {}) {
     addEventListener() {},
     removeEventListener() {},
     querySelector() { return null; },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) { return hooks.queryAll ? hooks.queryAll(selector) : []; },
     getElementById() { return null; }
   };
   const context = {
@@ -143,8 +145,8 @@ function loadUserscript(seed = {}, hooks = {}) {
     console: fakeConsole,
     URL,
     URLSearchParams,
-    setTimeout,
-    clearTimeout,
+    setTimeout: timerSet,
+    clearTimeout: timerClear,
     setInterval,
     clearInterval,
     Date: FakeDate,
@@ -214,18 +216,17 @@ test('默认直推逐件确认：载荷保留并带唯一时间标记，确认�
     tags: ['tagA']
   });
   const { api, sb } = env;
-  const calls = { bridge: 0, add: [], wait: [], ordered: [] };
-  const originals = { add: api.eagle.addFromURL, wait: api.eagle.waitUntilAllIndexed, indexed: api.eagle.waitUntilIndexed, xhr: sb.GM_xmlhttpRequest };
+  const calls = { bridge: 0, add: [], ordered: [] };
+  const originals = { add: api.eagle.addFromURL, indexed: api.eagle.waitUntilIndexed, xhr: sb.GM_xmlhttpRequest };
   api.eagle.addFromURL = async (payload) => { calls.add.push(payload); return { data: { id: 'new-item-id' } }; };
   api.eagle.waitUntilIndexed = async (task, options) => { calls.ordered.push([task.index, options]); return true; };
-  api.eagle.waitUntilAllIndexed = async (pending) => { calls.wait.push(pending.map((t) => t.index)); return true; };
   // 当前脚本模块在加载时已捕获 GM_xmlhttpRequest；若误入桥会真正尝试请求并失败，故用闭包外标记加报错确认。
   sb.GM_xmlhttpRequest = (...args) => { calls.bridge += 1; throw new Error('直推不应调用桥'); };
   const tweet = makeTweet();
   const websiteKey = api.eagle.normalizeUrl(`https://x.com/alice/status/${tweet.id}`);
   api.eagle.lookupCache.set(websiteKey, [{ name: 'old' }]);
   const progress = [];
-  const result = await api.pushTweet(tweet, { confirm: true, silent: true, batchKey: 'direct-check', onProgress: (p) => progress.push(p) });
+  const result = await api.pushTweet(tweet, { silent: true, batchKey: 'direct-check', onProgress: (p) => progress.push(p) });
   assert.equal(result.ok, true);
   assert.equal(result.saved, 1);
   assert.equal(result.skipped, 0);
@@ -248,8 +249,6 @@ test('默认直推逐件确认：载荷保留并带唯一时间标记，确认�
   assert.equal(calls.ordered[0][1].modificationTime, calls.add[0].modificationTime);
   assert.equal(calls.ordered[0][1].timeoutMs, 120000);
   assert.equal(calls.ordered[0][1].readyTimeoutMs, 15000);
-  assert.equal(calls.wait.length, 1, '原直推后台确认仍必须调用');
-  assert.deepEqual(Array.from(calls.wait[0]), [0]);
   assert.equal(progress.length, 1);
   assert.deepEqual({ ...progress[0] }, { done: 1, total: 1, saved: 1, skipped: 0, failed: 0, stopped: false });
   assert.equal(api.eagle.lookupCache.has(websiteKey), false, '直推后清查重缓存语义保留');
@@ -258,7 +257,6 @@ test('默认直推逐件确认：载荷保留并带唯一时间标记，确认�
   assert.equal(api.eagle.baseURL, 'http://127.0.0.1:41595');
   // 还原外部 stub 不是必须（VM 隔离），这里仅确认原对象存在并可恢复。
   api.eagle.addFromURL = originals.add;
-  api.eagle.waitUntilAllIndexed = originals.wait;
   api.eagle.waitUntilIndexed = originals.indexed;
   sb.GM_xmlhttpRequest = originals.xhr;
   await sleep(0);
@@ -277,7 +275,6 @@ test('批量直推按推文和媒体顺序串行入库：A1→A2→B1→B2，不
   let pending = 0;
   let maxPending = 0;
   let nextId = 0;
-  api.eagle.waitUntilAllIndexed = async () => true;
   api.eagle.addFromURL = async (payload) => {
     const label = Object.keys(delays).find((key) => payload.url.includes(key));
     assert.ok(label, '测试素材 URL 应可识别');
@@ -302,10 +299,10 @@ test('批量直推按推文和媒体顺序串行入库：A1→A2→B1→B2，不
 
   const progressA = [];
   const a = await api.pushTweet(makeTweet({ id: 'order-A', media: [photo('bridgeA1'), photo('bridgeA2')] }), {
-    silent: true, confirm: false, batchKey: 'batch:order', onProgress: (p) => progressA.push({ ...p })
+    silent: true, batchKey: 'batch:order', onProgress: (p) => progressA.push({ ...p })
   });
   const b = await api.pushTweet(makeTweet({ id: 'order-B', media: [photo('bridgeB1'), photo('bridgeB2')] }), {
-    silent: true, confirm: false, batchKey: 'batch:order'
+    silent: true, batchKey: 'batch:order'
   });
   assert.deepEqual([a.ok, a.saved, a.unconfirmed, a.processed, a.total], [true, 2, 0, 2, 2]);
   assert.deepEqual([b.ok, b.saved, b.unconfirmed, b.processed, b.total], [true, 2, 0, 2, 2]);
@@ -320,13 +317,11 @@ test('直推入库确认超时：不提交后续媒体、不虚报成功；v1 �
   const env = loadUserscript({ folderId: 'folder-timeout', skipExisting: false });
   const { api } = env;
   const submitted = [];
-  let fullWaitCalls = 0;
   let progressCalls = 0;
   api.eagle.addFromURL = async (payload) => { submitted.push(payload); return {}; };
   api.eagle.waitUntilIndexed = async () => false;
-  api.eagle.waitUntilAllIndexed = async () => { fullWaitCalls += 1; return true; };
   const result = await api.pushTweet(makeTweet({ id: 'timeout-A', media: [photo('bridgeA1'), photo('bridgeA2')] }), {
-    silent: true, confirm: true, onProgress: () => { progressCalls += 1; }
+    silent: true, onProgress: () => { progressCalls += 1; }
   });
   assert.equal(submitted.length, 1, '首张未确认入库，第二张不得提交');
   assert.equal(result.ok, false);
@@ -340,7 +335,6 @@ test('直推入库确认超时：不提交后续媒体、不虚报成功；v1 �
   assert.match(result.firstError, /等待 Eagle 入库超时/);
   assert.match(result.firstError, /已停止提交后续 1 个媒体/);
   assert.equal(progressCalls, 0);
-  assert.equal(fullWaitCalls, 0);
 
   // v1 返回相同 URL/文件名的旧条目时不得误判为本次提交已入库。
   const fresh = loadUserscript({ folderId: 'folder-marker' });
@@ -417,11 +411,10 @@ test('桥成功路径：Bearer 鉴权、完整载荷、状态轮询到 done 才�
     const { api } = env;
     let directCalled = 0;
     api.eagle.addFromURL = async () => { directCalled += 1; throw new Error('桥模式不应调用原直推'); };
-    api.eagle.waitUntilAllIndexed = async () => { directCalled += 1; return true; };
     api.eagle.findExisting = async () => { directCalled += 1; throw new Error('skipExisting=false 不应查重'); };
     const tweet = makeTweet({ id: '987654321', media: [photo('bridgeAAA'), photo('bridgeBBB')] });
     const progress = [];
-    const result = await api.pushTweet(tweet, { silent: true, confirm: true, onProgress: (p) => progress.push(p) });
+    const result = await api.pushTweet(tweet, { silent: true, onProgress: (p) => progress.push(p) });
     assert.equal(result.bridge, true);
     assert.equal(result.ok, true);
     assert.equal(result.saved, 2);
@@ -508,8 +501,6 @@ test('桥地址/令牌异常：401、缺失令牌、不可达都明确失败且�
   try {
     // 401：Bearer 错令牌，不能继续轮询。
     const env401 = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'wrong-token', skipExisting: false });
-    let waitCalls = 0;
-    env401.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
     const bad = await env401.api.pushTweet(makeTweet(), { silent: true });
     assert.equal(bad.ok, false);
     assert.equal(bad.saved, 0);
@@ -520,7 +511,6 @@ test('桥地址/令牌异常：401、缺失令牌、不可达都明确失败且�
     assert.match(bad.firstError, /UNAUTHORIZED/);
     assert.equal(bridge.requests.filter((r) => r.path === '/tasks').length, 1);
     assert.equal(bridge.requests.some((r) => r.method === 'GET'), false);
-    assert.equal(waitCalls, 0);
     assert.equal(env401.logs.map((line) => line.text).join('\n').includes('wrong-token'), false);
 
     // 缺少令牌在本地直接拒绝，不发出请求。
@@ -572,8 +562,6 @@ test('部分成功与 failed 轮询：只有 done 的媒体入库，failed 必�
   });
   try {
     const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', folderId: 'fid', skipExisting: false });
-    let waitCalls = 0;
-    env.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
     const progress = [];
     const tweet = makeTweet({ id: '222222222', media: [photo('bridgeAAA'), photo('bridgeBBB')] });
     const result = await env.api.pushTweet(tweet, { silent: true, onProgress: (p) => progress.push(p) });
@@ -588,7 +576,6 @@ test('部分成功与 failed 轮询：只有 done 的媒体入库，failed 必�
     assert.match(result.firstError, /DOWNLOAD_FAILED/);
     assert.match(result.firstError, /素材服务器 403/);
     assert.match(result.firstError, /partial-2/);
-    assert.equal(waitCalls, 0, '桥成功/失败都不应调用原直推后台确认');
     const failedEvent = progress.filter((p) => p.bridge && p.bridge.status === 'failed').at(-1);
     assert.ok(failedEvent, '失败状态应进入进度回调');
     assert.equal(failedEvent.skipped, 0);
@@ -686,8 +673,6 @@ test('轮询超时：明确报 BRIDGE_TIMEOUT 与任务 ID，未完成不计 sav
   });
   try {
     const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 10, skipExisting: false });
-    let waitCalls = 0;
-    env.api.eagle.waitUntilAllIndexed = async () => { waitCalls += 1; return true; };
     let baseClock = null;
     const originalSetTimeout = globalThis.setTimeout;
     // 在首个 GET 得到 queued 后，把脚本可见时钟拨过 10 秒；不能真的等十秒。
@@ -710,7 +695,6 @@ test('轮询超时：明确报 BRIDGE_TIMEOUT 与任务 ID，未完成不计 sav
     assert.match(result.firstError, /超时/);
     assert.match(result.firstError, /10 秒/);
     assert.match(result.firstError, /下载桥超时/);
-    assert.equal(waitCalls, 0);
     assert.ok(bridge.requests.filter((r) => r.method === 'GET').length >= 1);
     assert.equal(bridge.requests.some((r) => r.path.endsWith('/cancel')), false);
   } finally {
@@ -896,7 +880,6 @@ test('作者文件夹：在用户选中的父夹下复用或创建，传给直�
   };
   api.eagle.addFromURL = async (payload) => { sent.push(payload); };
   api.eagle.waitUntilIndexed = async () => true;
-  api.eagle.waitUntilAllIndexed = async () => true;
   sb.GM_xmlhttpRequest = () => { throw new Error('直推不应走下载桥'); };
 
   const result = await api.pushTweet(makeTweet(), { silent: true, batchKey: 'batch-create-author' });
@@ -1023,8 +1006,6 @@ test('浏览器预取按推文/媒体严格顺序提交，且同时在途取图�
     await sleep(label.endsWith('A1') ? 14 : 2);
     return true;
   };
-  api.eagle.waitUntilAllIndexed = async () => true;
-
   const session = api.createImagePrefetchSession();
   const makeTasks = (id, labels) => labels.map((label, index) => ({
     url: `https://pbs.twimg.com/media/${label}?format=jpg&name=orig`,
@@ -1042,14 +1023,14 @@ test('浏览器预取按推文/媒体严格顺序提交，且同时在途取图�
   ));
   const progressA = [];
   const a = await api.pushTweet(makeTweet({ id: 'prefetch-A', media: [photo('prefetchA1'), photo('prefetchA2')] }), {
-    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session,
+    silent: true, batchKey: 'batch:prefetch', prefetchSession: session,
     onProgress: (p) => progressA.push({ ...p })
   });
   const b = await api.pushTweet(makeTweet({ id: 'prefetch-B', media: [photo('prefetchB1'), photo('prefetchB2')] }), {
-    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session
+    silent: true, batchKey: 'batch:prefetch', prefetchSession: session
   });
   const c = await api.pushTweet(makeTweet({ id: 'prefetch-C', media: [photo('prefetchC1'), photo('prefetchC2')] }), {
-    silent: true, confirm: false, batchKey: 'batch:prefetch', prefetchSession: session
+    silent: true, batchKey: 'batch:prefetch', prefetchSession: session
   });
   session.close();
 
@@ -1093,10 +1074,9 @@ test('预取失败不阻断推送：回退原图 URL 交给 Eagle 下载，不�
     return { data: { id: `fallback-${added.length}` } };
   };
   api.eagle.waitUntilIndexed = async () => true;
-  api.eagle.waitUntilAllIndexed = async () => true;
 
   const result = await api.pushTweet(makeTweet({ id: 'fallback-A', media: [photo('fallbackA1'), photo('fallbackA2')] }), {
-    silent: true, confirm: false
+    silent: true
   });
   assert.equal(result.ok, true);
   assert.equal(result.saved, 2);
@@ -1127,11 +1107,10 @@ test('停止批次时立即取消挂起的预取，不等 60 秒，也不提交�
   };
   api.eagle.addFromURL = async () => { submitted += 1; return { data: { id: 'should-not-add' } }; };
   api.eagle.waitUntilIndexed = async () => true;
-  api.eagle.waitUntilAllIndexed = async () => true;
 
   const startedAt = Date.now();
   const result = await api.pushTweet(makeTweet({ id: 'stop-A', media: [photo('stopA1'), photo('stopA2'), photo('stopA3')] }), {
-    silent: true, confirm: false,
+    silent: true,
     shouldStop: () => Date.now() - startedAt >= 120
   });
   const elapsed = Date.now() - startedAt;
@@ -1165,7 +1144,6 @@ test('批量共享预取遇到停止会清理尚未消费的引用，恢复后�
     return { data: { id: `resume-${added.length}` } };
   };
   api.eagle.waitUntilIndexed = async () => true;
-  api.eagle.waitUntilAllIndexed = async () => true;
   const finishOne = (name) => {
     const details = pending.get(name);
     assert.ok(details, `应存在 ${name} 的挂起请求`);
@@ -1186,7 +1164,7 @@ test('批量共享预取遇到停止会清理尚未消费的引用，恢复后�
   assert.deepEqual([...pending.keys()], ['resumeA1', 'resumeA2']);
   const firstStartedAt = Date.now();
   const first = await api.pushTweet(makeTweet({ id: 'resume-A', media: [photo('resumeA1'), photo('resumeA2')] }), {
-    silent: true, confirm: false, prefetchSession: session,
+    silent: true, prefetchSession: session,
     shouldStop: () => Date.now() - firstStartedAt >= 120
   });
   assert.equal(first.stopped, true);
@@ -1198,7 +1176,7 @@ test('批量共享预取遇到停止会清理尚未消费的引用，恢复后�
   session.schedule(aTasks);
   assert.deepEqual([...pending.keys()], ['resumeA1', 'resumeA2']);
   const secondPromise = api.pushTweet(makeTweet({ id: 'resume-A', media: [photo('resumeA1'), photo('resumeA2')] }), {
-    silent: true, confirm: false, prefetchSession: session
+    silent: true, prefetchSession: session
   });
   finishOne('resumeA1');
   finishOne('resumeA2');
@@ -1280,4 +1258,65 @@ test('预取在响应头不可靠时按文件内容识别图片类型；网页�
   assert.equal(goodResult.dataUrl, `data:image/png;base64,${png.toString('base64')}`);
   assert.equal(badResult, null, '取回错误内容时应当回退原直推，而不是把 HTML 装成图片');
   assert.ok(env.logs.some((entry) => entry.level === 'warn' && entry.text.includes('受支持的图片内容')));
+});
+
+test('批量列表跳转：目标未渲染时按条目作者和推文 id 打开详情页', () => {
+  const env = loadUserscript({});
+  const original = env.sb.location.href;
+  const target = env.api.resolveBatchJumpTarget({ id: '987654321', handle: 'bob', tweet: { id: '987654321' } });
+  assert.equal(target.url, 'https://x.com/bob/status/987654321');
+  assert.equal(target.article, null);
+  assert.equal(env.sb.location.href, original, '解析目标本身不应触发页面跳转');
+  assert.equal(env.api.resolveBatchJumpTarget({ id: '987654321', handle: '', tweet: { id: '987654321' } }).url, 'https://x.com/i/web/status/987654321');
+});
+
+test('批量列表跳转：目标已在页面中时滚动高亮而不是打开详情页', () => {
+  const classNames = new Set();
+  let scrolled = false;
+  const article = {
+    isConnected: true,
+    offsetWidth: 320,
+    querySelector(selector) {
+      if (selector !== 'time') return null;
+      return { closest: () => ({ getAttribute: () => '/alice/status/987654321' }) };
+    },
+    scrollIntoView() { scrolled = true; },
+    classList: {
+      add(name) { classNames.add(name); },
+      remove(name) { classNames.delete(name); }
+    }
+  };
+  const timers = [];
+  const env = loadUserscript({}, {
+    queryAll: (selector) => selector === 'article[data-testid="tweet"]' ? [article] : [],
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: () => {}
+  });
+  const original = env.sb.location.href;
+  const target = env.api.resolveBatchJumpTarget({ id: '987654321', handle: 'alice', tweet: { id: '987654321' } });
+  assert.equal(target.article, article);
+  assert.equal(target.url, '');
+  env.api.revealJumpArticle(target.article);
+  assert.equal(scrolled, true);
+  assert.equal(classNames.has('x-eagle-jump-focus'), true);
+  assert.equal(timers.at(-1).ms, 3200);
+  timers.at(-1).fn();
+  assert.equal(classNames.has('x-eagle-jump-focus'), false, '高亮应在 3.2 秒后自动移除');
+  assert.equal(env.sb.location.href, original, '已渲染目标不应触发详情页跳转');
+  const secondClassNames = new Set();
+  const secondArticle = {
+    isConnected: true,
+    offsetWidth: 320,
+    scrollIntoView() {},
+    classList: {
+      add(name) { secondClassNames.add(name); },
+      remove(name) { secondClassNames.delete(name); }
+    }
+  };
+  env.api.revealJumpArticle(article);
+  env.api.revealJumpArticle(secondArticle);
+  assert.equal(classNames.has('x-eagle-jump-focus'), false, '连续跳转时上一条推文不应残留高亮');
+  assert.equal(secondClassNames.has('x-eagle-jump-focus'), true);
+  timers.at(-1).fn();
+  assert.equal(secondClassNames.has('x-eagle-jump-focus'), false);
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.8.3
+// @version      1.9.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -169,15 +169,16 @@
   const userIdCache = new Map();
   const USER_CACHE_LIMIT = 500;
 
+  // Map 保持插入序：重插会移到末尾；超限删最早条目，防长时间挂机内存膨胀
+  const putCapped = (map, key, value, limit) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > limit) map.delete(map.keys().next().value);
+  };
+
   const cacheTweet = (tweet) => {
     if (!tweet || !tweet.id) return;
-    // Map 保持插入序：超限时删最早进入的条目，防长时间挂机的内存膨胀
-    if (tweetCache.has(tweet.id)) tweetCache.delete(tweet.id);
-    tweetCache.set(tweet.id, tweet);
-    while (tweetCache.size > TWEET_CACHE_LIMIT) {
-      const oldest = tweetCache.keys().next().value;
-      tweetCache.delete(oldest);
-    }
+    putCapped(tweetCache, tweet.id, tweet, TWEET_CACHE_LIMIT);
   };
 
   const pickCount = (value) => {
@@ -232,12 +233,8 @@
         if (typeof value === 'number' && Number.isNaN(value)) continue;
         merged[field] = value;
       }
-      userCache.set(key, merged);
+      putCapped(userCache, key, merged, USER_CACHE_LIMIT);
       if (merged.restId) userIdCache.set(String(merged.restId), key);
-      while (userCache.size > USER_CACHE_LIMIT) {
-        const oldest = userCache.keys().next().value;
-        userCache.delete(oldest);
-      }
       return merged;
     } catch (err) {
       log.debug('cacheUser failed', err);
@@ -266,17 +263,9 @@
     const out = {};
     if (!headers) return out;
     try {
-      if (Array.isArray(headers)) {
-        headers.forEach((pair) => {
-          if (pair && pair.length >= 2) out[String(pair[0]).toLowerCase()] = String(pair[1]);
-        });
-      } else if (typeof headers.forEach === 'function') {
-        headers.forEach((value, key) => { out[String(key).toLowerCase()] = String(value); });
-      } else if (typeof headers === 'object') {
-        Object.keys(headers).forEach((key) => {
-          const value = headers[key];
-          if (value !== undefined && value !== null) out[String(key).toLowerCase()] = String(value);
-        });
+      const entries = typeof headers.entries === 'function' ? headers.entries() : Array.isArray(headers) ? headers : Object.entries(headers);
+      for (const [key, value] of entries) {
+        if (value !== undefined && value !== null) out[String(key).toLowerCase()] = String(value);
       }
     } catch (err) {
       log.debug('headersToObject failed', err);
@@ -534,11 +523,26 @@
     }
   };
 
+  /** 从 HTML 的 RSC 流式载荷（script[data-tsr-stream-part]）解析并收集推文与用户。 */
+  const parseRscTweets = (html) => {
+    const out = new Map();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    doc.querySelectorAll('script[data-tsr-stream-part]').forEach((part) => {
+      for (const m of (part.textContent || '').matchAll(/value:"((?:[^"\\]|\\.)*)"/g)) {
+        try {
+          const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
+          collectTweets(obj, out, 0);
+          harvestUsersFromJson(obj);
+        } catch (err) { /* 单段解析失败不影响其它段 */ }
+      }
+    });
+    return out;
+  };
+
   /**
    * 新版详情页既不请求 TweetDetail，也不留 __INITIAL_STATE__，
-   * 推文数据（含视频 variants）只存在于首屏 HTML 的 RSC 流式载荷里：
-   *   <script data-tsr-stream-part>$$R[36]={kind:0,value:"{\"data\":{\"tweet_result_by_rest_id\":...}}"}
-   * 用同源请求重取一次 HTML，把每段 value:"..." 反转义后交给 collectTweets。
+   * 推文数据（含视频 variants）只存在于首屏 HTML 的 RSC 流式载荷里。
+   * 用同源请求重取一次 HTML，解析后补齐缓存。
    */
   const harvestFromHtml = () => {
     try {
@@ -549,24 +553,9 @@
         onload: (res) => {
           try {
             if (!res || res.status !== 200 || !res.responseText) return;
-            const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
-            const parts = doc.querySelectorAll('script[data-tsr-stream-part]');
-            let got = 0;
-            parts.forEach((part) => {
-              const code = part.textContent || '';
-              const re = /value:"((?:[^"\\]|\\.)*)"/g;
-              let m = re.exec(code);
-              while (m) {
-                try {
-                  const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
-                  const out = new Map();
-                  collectTweets(obj, out, 0);
-                  out.forEach((tweet) => { cacheTweet(tweet); got += 1; });
-                  harvestUsersFromJson(obj);
-                } catch (err) { /* 单段解析失败不影响其它段 */ }
-                m = re.exec(code);
-              }
-            });
+            const out = parseRscTweets(res.responseText);
+            out.forEach((tweet) => cacheTweet(tweet));
+            const got = out.size;
             if (got) console.info(`[x-eagle] HTML 载荷解析到 ${got} 条推文数据`);
             else console.info('[x-eagle] HTML 载荷里没解析到推文');
           } catch (err) {
@@ -595,22 +584,7 @@
         onload: (res) => {
           try {
             if (!res || res.status !== 200 || !res.responseText) return resolve(null);
-            const doc = new DOMParser().parseFromString(res.responseText, 'text/html');
-            const parts = doc.querySelectorAll('script[data-tsr-stream-part]');
-            const out = new Map();
-            parts.forEach((part) => {
-              const code = part.textContent || '';
-              const re = /value:"((?:[^"\\]|\\.)*)"/g;
-              let m = re.exec(code);
-              while (m) {
-                try {
-                  const obj = JSON.parse(JSON.parse('"' + m[1] + '"'));
-                  collectTweets(obj, out, 0);
-                  harvestUsersFromJson(obj);
-                } catch (err) { /* 单段解析失败不影响其它段 */ }
-                m = re.exec(code);
-              }
-            });
+            const out = parseRscTweets(res.responseText);
             out.forEach((tweet) => cacheTweet(tweet));
             const hit = out.get(String(id)) || null;
             if (hit) console.info(`[x-eagle] 按 id 现取成功：${id}（媒体 ${(hit.media || []).length} 个）`);
@@ -1286,33 +1260,6 @@
           }
         }
         throw err;
-      }
-    },
-
-    /**
-     * 等一批素材全部进库：逐轮对还没命中的 task 复查，全部命中才返回 true。
-     * 之前只查 committed 的最后一条，图集里最后一张走代理慢时就误报「待确认入库」。
-     */
-    async waitUntilAllIndexed(tasks, options) {
-      const opts = options || {};
-      const timeoutMs = Number(opts.timeoutMs || 90000);
-      const intervalMs = Number(opts.intervalMs || 900);
-      const deadline = Date.now() + timeoutMs;
-      const pending = tasks.slice();
-      let round = 0;
-      for (;;) {
-        round += 1;
-        for (let i = pending.length - 1; i >= 0; i -= 1) {
-          try {
-            if (await this.findExisting(pending[i], { fresh: true })) pending.splice(i, 1);
-          } catch (err) {
-            log.debug('waitUntilAllIndexed lookup failed', err);
-          }
-        }
-        if (pending.length === 0) return true;
-        if (Date.now() >= deadline) return false;
-        const pause = round <= 2 ? 120 : Math.min(intervalMs * Math.ceil((round - 2) / 2), 2000);
-        await sleep(pause);
       }
     },
 
@@ -2025,6 +1972,8 @@ article.x-eagle-selected{box-shadow:inset 0 0 0 2px rgba(29,155,240,0.5);border-
 .x-eagle-batch-row-btn{flex:0 0 auto;padding:5px 8px;border-radius:14px;border:1px solid rgba(29,155,240,0.5);background:rgba(29,155,240,0.12);color:#9fd7ff;font-size:11px;cursor:pointer;white-space:nowrap;}
 .x-eagle-batch-row-btn:hover{background:rgba(29,155,240,0.24);color:#fff;}
 .x-eagle-batch-row-btn:disabled{opacity:0.45;cursor:not-allowed;}
+.x-eagle-batch-jump-btn{border-color:rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);color:#cbd5e1;}
+.x-eagle-batch-jump-btn:hover{background:rgba(255,255,255,0.14);color:#fff;}
 @keyframes x-eagle-jump-pulse{0%{box-shadow:0 0 0 0 rgba(29,155,240,0.65);}100%{box-shadow:0 0 0 14px rgba(29,155,240,0);}}
 article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset:2px;border-radius:12px;animation:x-eagle-jump-pulse 1.2s ease-out 2;}
   .x-eagle-batch-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px;}
@@ -2935,7 +2884,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
 
   /**
    * 下载桥模式：逐个媒体提交并轮询到插件确认 done。只有 done 才计入已入库；
-   * 不调用原直推 addFromURL / 后台 waitUntilAllIndexed 二次确认。
+   * 不复用原直推的下载与入库确认。
    */
   const pushTweetViaBridge = async (tweet, options, tasks, tags, folders, preWarning) => {
     const opts = options || {};
@@ -3453,7 +3402,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     if (localPrefetch) localPrefetch.schedule(tasks);
     // Eagle 的下载队列是并发的：addFromURL 只代表排进队列，谁先下载完谁先入库。
     // 所以直推必须逐件等真正出现在素材库后再提交下一件；只等最后一批会把多图跨推文
-    // 按下载完成先后交错入库（A1、B1、A2、B2）。即使批量面板传 confirm:false 也必须等。
+    // 按下载完成先后交错入库（A1、B1、A2、B2）。
     // v2 返回新条目 id；v1 不返回 id，用本次提交专属的 modificationTime 辨认新条目。
     const orderWaitMs = 120000;
     const committed = [];
@@ -3570,18 +3519,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         showToast(`✅ Eagle 已确认入库：${parts.join('，')}`, 2500);
       }
     }
-    // 直推每件已同步确认；这里的汇总确认只为兼容原来的成功提示（通常首轮就会通过）。
-    if (committed.length > 0 && opts.confirm !== false && unconfirmed === 0) {
-      const pending = committed.slice();
-      const pendingCount = pending.length;
-      eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
-        .then((ok) => {
-          if (silent) return;
-          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 2500);
-          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 3000);
-        })
-        .catch(() => {});
-    }
     return { ok: failed === 0 && unconfirmed === 0 && !stopped, saved, skipped, failed, unconfirmed, firstError, committed, doneTasks, stopped, processed, total: tasks.length };
   };
 
@@ -3635,6 +3572,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
   let batchJumpCursorId = '';
   let batchJumpHistory = [];
   let batchJumpTimer = null;
+  let batchJumpArticle = null;
   let batchJumping = false;
   const BATCH_POOL_MAX = 500;
   const BATCH_FETCH_PAGE_SLEEP = 550;
@@ -3777,6 +3715,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
   };
 
+  const COMPACT_COUNT_FACTORS = { K: 1e3, M: 1e6, B: 1e9, '万': 1e4, '亿': 1e8 };
   const parseCompactCount = (text) => {
     const raw = String(text == null ? '' : text).replace(/,/g, '').trim();
     const match = raw.match(/(\d+(?:\.\d+)?)\s*([KMB万亿]?)/i);
@@ -3784,32 +3723,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     const num = parseFloat(match[1]);
     if (!Number.isFinite(num)) return NaN;
     const unit = String(match[2] || '').toUpperCase();
-    const factor = unit === 'K' ? 1e3
-      : unit === 'M' ? 1e6
-        : unit === 'B' ? 1e9
-          : unit === '万' ? 1e4
-            : unit === '亿' ? 1e8 : 1;
-    return Math.round(num * factor);
-  };
-
-  const formatCount = (value) => {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return '';
-    if (num >= 1e8) return `${(num / 1e8).toFixed(1).replace(/\.0$/, '')}亿`;
-    if (num >= 1e4) return `${(num / 1e4).toFixed(1).replace(/\.0$/, '')}万`;
-    return num.toLocaleString('en-US');
-  };
-
-  const formatJoinedDate = (profile) => {
-    if (!profile) return '';
-    if (profile.joined) {
-      const date = formatTime(profile.joined);
-      if (date && date.length >= 6) {
-        return `${date.slice(0, 4)}年${Number(date.slice(4, 6))}月加入`;
-      }
-    }
-    if (profile.joinedText) return String(profile.joinedText).replace(/^Joined\s+/i, '').trim();
-    return '';
+    return Math.round(num * (COMPACT_COUNT_FACTORS[unit] || 1));
   };
 
   const hasProfileValue = (value) => value !== undefined && value !== null && value !== ''
@@ -3883,12 +3797,8 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       merged.handle = handle;
       merged.updatedAt = Date.now();
       const cacheKey = handle.toLowerCase();
-      userCache.set(cacheKey, merged);
+      putCapped(userCache, cacheKey, merged, USER_CACHE_LIMIT);
       if (merged.restId) userIdCache.set(String(merged.restId), cacheKey);
-      while (userCache.size > USER_CACHE_LIMIT) {
-        const oldest = userCache.keys().next().value;
-        userCache.delete(oldest);
-      }
       return merged;
     } catch (err) {
       log.debug('refreshProfileFromDom failed', err);
@@ -4714,6 +4624,59 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     return findRenderedArticle(id) || null;
   };
 
+  const revealJumpArticle = (article) => {
+    if (!article) return false;
+    if (batchJumpArticle && batchJumpArticle !== article) {
+      try { batchJumpArticle.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
+    }
+    batchJumpArticle = article;
+    try {
+      article.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (err) {
+      article.scrollIntoView();
+    }
+    article.classList.remove('x-eagle-jump-focus');
+    // 重新触发高亮动画
+    void article.offsetWidth;
+    article.classList.add('x-eagle-jump-focus');
+    clearTimeout(batchJumpTimer);
+    batchJumpTimer = setTimeout(() => {
+      try { article.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
+      if (batchJumpArticle === article) batchJumpArticle = null;
+    }, 3200);
+    return true;
+  };
+
+  const resolveBatchJumpTarget = (item) => {
+    const targetId = String(item?.id || '');
+    if (!targetId) return null;
+    const article = findRenderedArticle(targetId)
+      || (item.article && item.article.isConnected ? item.article : null);
+    if (article) return { article, url: '' };
+    const url = buildItemPermalink(item);
+    return url ? { article: null, url } : null;
+  };
+
+  const jumpToBatchItem = (item) => {
+    if (batchBusy) return;
+    if (batchJumping) {
+      showToast('正在定位，请稍候', 2000);
+      return;
+    }
+    const target = resolveBatchJumpTarget(item);
+    if (!target) {
+      showToast('没找到这条推文在页面上的位置，请刷新页面后重试', 3000);
+      return;
+    }
+    if (target.article) {
+      revealJumpArticle(target.article);
+      showToast('已定位到这条推文', 2200);
+      return;
+    }
+    showToast('该推文未在当前时间线加载，正在跳转到它的详情页', 3000);
+    window.location.href = target.url;
+  };
+
   const jumpToNextUnpushed = async () => {
     if (batchJumping) return;
     if (batchBusy || batchLoading) {
@@ -4766,20 +4729,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         article = await scrollAndFindJumpArticle(chosen, direction, 8);
       }
       console.info(`[x-eagle] 跳转到未推送：id=${chosen.id} 锚点索引=${anchorIndex} 总数=${all.length} 候选=${candidates.length} 跳过图片=${config.jumpSkipImages === true} 跳过视频=${config.jumpSkipVideos === true} 不向上=${config.jumpNoUp === true}`);
-      if (article) {
-        try {
-          article.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        } catch (err) {
-          article.scrollIntoView();
-        }
-        article.classList.remove('x-eagle-jump-focus');
-        // 重新触发高亮动画
-        void article.offsetWidth;
-        article.classList.add('x-eagle-jump-focus');
-        clearTimeout(batchJumpTimer);
-        batchJumpTimer = setTimeout(() => {
-          try { article.classList.remove('x-eagle-jump-focus'); } catch (err) { /* noop */ }
-        }, 3200);
+      if (revealJumpArticle(article)) {
         showToast(`已定位到下一条未推送推文（共 ${candidates.length} 条未推送）`, 2200);
         return;
       }
@@ -4950,7 +4900,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       return;
     }
     const totalMedia = items.reduce((sum, item) => sum + item.mediaCount, 0);
-    const bridgeMode = config.downloadBridge === true;
     batchBusy = true;
     batchStopRequested = false;
     batchPauseSupported = true;
@@ -4971,7 +4920,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     updateBatchFooter();
     updateBatchProgressUi();
     const batchKey = `batch:${Date.now()}`;
-    const committed = [];
     let stopped = false;
     let okTweets = 0;
     let failTweets = 0;
@@ -4990,7 +4938,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         try {
           const result = await pushTweet(item.tweet, {
             silent: true,
-            confirm: false,
             batchKey,
             isPaused: () => batchPauseSupported && batchPaused,
             shouldStop: () => batchStopRequested,
@@ -5007,7 +4954,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
           batchProgress.saved += result.saved || 0;
           batchProgress.skipped += result.skipped || 0;
           batchProgress.failed += result.failed || 0;
-          if (Array.isArray(result.committed) && result.committed.length > 0) committed.push(...result.committed);
           syncItemProgress(item);
           updateBatchRowStatus(item.id);
           if (result.bridge && !result.stopped && result.ok !== true) {
@@ -5050,17 +4996,6 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     const bridgeWarningText = bridgeWarning ? `；提示：${bridgeWarning}` : '';
     batchProgress.message = `批量结束：${parts.join('，')}；媒体成功 ${batchProgress.saved}，跳过 ${batchProgress.skipped}，失败 ${batchProgress.failed}${bridgeErrorText}${bridgeWarningText}`;
     showToast(batchProgress.message, 5000);
-    // 下载桥的 committed 只包含插件已确认 done 的素材，不再调用原直推的二次确认。
-    if (committed.length > 0 && !bridgeMode && config.downloadBridge !== true) {
-      const pending = committed.slice();
-      const pendingCount = pending.length;
-      eagle.waitUntilAllIndexed(pending, { timeoutMs: 120000, intervalMs: 1200 })
-        .then((ok) => {
-          if (ok) showToast(`✅ Eagle 已确认 ${pendingCount} 个文件入库`, 2500);
-          else showToast(`⚠️ ${pendingCount} 个文件已提交，Eagle 还在下载（稍后到库里看即可）`, 3000);
-        })
-        .catch(() => {});
-    }
     if (panelOpen) {
       renderPanel();
       applyCardPosition();
@@ -5316,6 +5251,12 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       body.appendChild(text);
       body.appendChild(meta);
       row.appendChild(body);
+      const jumpRowBtn = makeButton('跳转', 'x-eagle-batch-row-btn x-eagle-batch-jump-btn', () => {
+        jumpToBatchItem(item);
+      });
+      jumpRowBtn.title = '跳转到这条推文（页面中已加载则滚动定位，否则打开详情页）';
+      jumpRowBtn.disabled = batchBusy;
+      row.appendChild(jumpRowBtn);
       const rowBtn = makeButton('推送', 'x-eagle-batch-row-btn', () => {
         if (batchBusy) return;
         pushSingleBatchItem(item.id).then();
@@ -5808,6 +5749,16 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     if (config.pushedBadge !== false) btn.classList.add('x-eagle-inline-pushed');
   };
 
+  const bindInlinePush = (btn, container, id) => {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (btn.classList.contains('x-eagle-inline-busy')) return;
+      btn.classList.add('x-eagle-inline-busy');
+      pushFromArticle(container, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
+    });
+  };
+
   const attachInlineButton = (article) => {
     try {
       // X 重渲染会删掉注入的节点但可能保留 dataset，只认 mark 会永久漏注入
@@ -5835,13 +5786,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       if (loadPushedIds().has(String(id))) {
         markInlinePushed(btn, id);
       }
-      btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (btn.classList.contains('x-eagle-inline-busy')) return;
-        btn.classList.add('x-eagle-inline-busy');
-        pushFromArticle(article, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
-      });
+      bindInlinePush(btn, article, id);
       // v1.2.5：批量改为「先勾选、再统一推」，不再依赖当前可见列表；v1.2.6 勾选框移到操作栏最左（评论键左侧）
       if (config.batchPush !== false && !isStatusDetailPage()) {
         host.insertBefore(buildCheckButton(id, article), host.firstElementChild);
@@ -6011,13 +5956,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       const btn = buildInlineButton();
       btn.dataset.xeagleTweetid = id;
       const container = bar.closest('[role="article"]') || bar.parentElement || document.body;
-      btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (btn.classList.contains('x-eagle-inline-busy')) return;
-        btn.classList.add('x-eagle-inline-busy');
-        pushFromArticle(container, id).finally(() => btn.classList.remove('x-eagle-inline-busy'));
-      });
+      bindInlinePush(btn, container, id);
       const host = findActionBarHost(bar);
       if (host) host.insertBefore(btn, host.lastElementChild);
       else bar.appendChild(btn);
@@ -6200,7 +6139,8 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       config, DEFAULT_CONFIG, eagle, bridge, pushTweet, openSettings,
       buildBridgeTaskPayload, validateBridgeTaskUrl, getBridgeTaskProgress,
       formatBridgeTaskProgress, formatBridgeError, normalizeBridgeTimeoutSeconds,
-      isPrefetchableImageTask, arrayBufferToBase64, createImagePrefetchSession
+      isPrefetchableImageTask, arrayBufferToBase64, createImagePrefetchSession,
+      jumpToBatchItem, resolveBatchJumpTarget, revealJumpArticle
     };
   }
 

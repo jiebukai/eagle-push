@@ -434,6 +434,133 @@ test('桥批量路径：单推文一次整批提交，并行轮询并按原图�
   }
 });
 
+test('桥批量路径：超过16个媒体分块串行提交，前一块全部结束后才提交下一块', async () => {
+  let seq = 0;
+  const bridge = await startFakeBridge({
+    batch: true,
+    batch(body) {
+      const tasks = body.tasks || [];
+      if (tasks.length > 16) {
+        return { status: 400, body: { ok: false, error: { code: 'BATCH_TOO_LARGE', message: '单次批量提交最多 16 个任务' } } };
+      }
+      return {
+        status: 202,
+        body: { ok: true, tasks: tasks.map((task, index) => ({ id: `gallery-${++seq}`, status: 'queued', groupIndex: index })) }
+      };
+    },
+    poll(id) {
+      return { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: `item-${id}` } } };
+    }
+  });
+  try {
+    const names = Array.from({ length: 20 }, (_, index) => `gallery${String(index).padStart(2, '0')}`);
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 30, skipExisting: false });
+    const result = await env.api.pushTweet(makeTweet({ id: '246813580', media: names.map(photo) }), { silent: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.saved, 20);
+    assert.equal(result.failed, 0);
+    assert.equal(result.processed, 20);
+    const posts = bridge.requests.filter((request) => request.method === 'POST');
+    assert.deepEqual(posts.map((request) => request.body.tasks.length), [16, 4]);
+    const submitted = posts.flatMap((request) => request.body.tasks.map((task) => task.url.match(/gallery\d+/)[0]));
+    assert.deepEqual(submitted, names, '分块后提交顺序仍应与推文媒体顺序一致');
+    assert.deepEqual(Array.from(result.committed, (task) => task.url.match(/gallery\d+/)[0]), names);
+    const postIndexes = bridge.requests.flatMap((request, index) => request.method === 'POST' ? [index] : []);
+    assert.equal(postIndexes.length, 2);
+    const between = bridge.requests.slice(postIndexes[0] + 1, postIndexes[1]);
+    assert.equal(between.length, 16, '第一块的16个任务全部确认后才应提交第二块');
+    assert.ok(between.every((request) => request.method === 'GET'));
+    assert.equal(new Set(between.map((request) => request.path)).size, 16);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥批量路径：分块后单张终态失败只计该张，不重提且仍处理后续分块', async () => {
+  let seq = 0;
+  const bridge = await startFakeBridge({
+    batch: true,
+    batch(body) {
+      const tasks = body.tasks || [];
+      assert.ok(tasks.length <= 16);
+      return {
+        status: 202,
+        body: { ok: true, tasks: tasks.map((task, index) => ({ id: `split-${++seq}`, status: 'queued', groupIndex: index })) }
+      };
+    },
+    poll(id) {
+      if (id === 'split-2') {
+        return { status: 200, body: { ok: true, task: { id, status: 'failed', error: { code: 'DOWNLOAD_FAILED', message: '模拟分块内单张失败' } } } };
+      }
+      return { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: `item-${id}` } } };
+    }
+  });
+  try {
+    const names = Array.from({ length: 17 }, (_, index) => `split${String(index).padStart(2, '0')}`);
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 30, skipExisting: false });
+    const result = await env.api.pushTweet(makeTweet({ id: '246813581', media: names.map(photo) }), { silent: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 16);
+    assert.equal(result.failed, 1);
+    assert.equal(result.processed, 17);
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0], /模拟分块内单张失败/);
+    assert.deepEqual(Array.from(result.committed, (task) => task.url.match(/split\d+/)[0]), names.filter((name) => name !== 'split01'));
+    const posts = bridge.requests.filter((request) => request.method === 'POST');
+    assert.deepEqual(posts.map((request) => request.body.tasks.length), [16, 1], '失败张不得重新提交');
+    assert.equal(posts.flatMap((request) => request.body.tasks).length, 17);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥批量路径：前一块有任务超时仍可能入库时，不提交后续分块并明确报告剩余媒体', async () => {
+  let seq = 0;
+  const bridge = await startFakeBridge({
+    batch: true,
+    batch(body) {
+      const tasks = body.tasks || [];
+      return {
+        status: 202,
+        body: { ok: true, tasks: tasks.map((task, index) => ({ id: `uncertain-${++seq}`, status: 'queued', groupIndex: index })) }
+      };
+    },
+    poll(id) {
+      if (id === 'uncertain-3') {
+        return { status: 200, body: { ok: true, task: { id, status: 'queued', progress: 0 } } };
+      }
+      return { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: `item-${id}` } } };
+    }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 10, skipExisting: false });
+    let baseClock = null;
+    const originalSetTimeout = globalThis.setTimeout;
+    env.sb.setTimeout = (fn, ms, ...args) => originalSetTimeout(() => {
+      if (ms === 5 && baseClock === null) {
+        baseClock = 11000;
+        env.clock.offset = baseClock;
+      }
+      fn(...args);
+    }, ms);
+    const names = Array.from({ length: 20 }, (_, index) => `held${String(index).padStart(2, '0')}`);
+    const result = await env.api.pushTweet(makeTweet({ id: '246813582', media: names.map(photo) }), { silent: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 15);
+    assert.equal(result.failed, 5);
+    assert.equal(result.processed, 20);
+    assert.equal(result.stopped, false);
+    assert.equal(result.committed.length, 15);
+    assert.ok(result.errors.some((message) => /BRIDGE_TIMEOUT/.test(message) && /uncertain-3/.test(message)));
+    assert.equal(result.errors.filter((message) => /BRIDGE_PREVIOUS_UNCONFIRMED/.test(message)).length, 4);
+    const posts = bridge.requests.filter((request) => request.method === 'POST');
+    assert.equal(posts.length, 1, '前一块结果不明时不得提交后续媒体');
+    assert.equal(posts[0].body.tasks.length, 16);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('桥批量路径：组内某张 failed 不阻塞其余轮询，只计真实 done 入库并保持提交单据顺序', async () => {
   const bridge = await startFakeBridge({
     batch: true,

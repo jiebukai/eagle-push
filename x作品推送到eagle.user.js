@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.10.0
+// @version      1.10.1
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1676,6 +1676,8 @@
    * 请求体/响应遵循插件共享契约：
    * POST {base}/tasks (202), GET {base}/tasks/{id}, POST {base}/tasks/{id}/cancel。
    */
+  // 插件 /tasks/batch 的硬上限；超长推文必须分成多批，且等前一批全部结束后才可提交下一批。
+  const MAX_BRIDGE_BATCH_TASKS = 16;
   const bridge = {
     pollIntervalMs: 1000,
     requestTimeoutMs: 15000,
@@ -3187,24 +3189,33 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
     if (entries.length === 0) return finish();
 
-    let initialStates;
-    try {
-      initialStates = await bridge.createTasks(entries.map((entry) => entry.payload));
-    } catch (err) {
-      if (err && err.code === 'BRIDGE_BATCH_UNSUPPORTED') {
-        log.warn('当前下载桥插件不支持批量提交，回落为逐张提交（无法并行下载）');
-        return pushTweetViaBridgeSerial(tweet, options, tasks, tags, folders, preWarning);
+    let submittedAny = false;
+    for (let chunkStart = 0; chunkStart < entries.length; chunkStart += MAX_BRIDGE_BATCH_TASKS) {
+      if (opts.shouldStop && opts.shouldStop()) {
+        stopped = true;
+        break;
       }
-      for (const entry of entries) {
-        failed += 1;
-        processed += 1;
-        serializeFailure(err);
-        emitProgress(null);
+      const chunk = entries.slice(chunkStart, chunkStart + MAX_BRIDGE_BATCH_TASKS);
+      let initialStates;
+      try {
+        initialStates = await bridge.createTasks(chunk.map((entry) => entry.payload));
+      } catch (err) {
+        if (err && err.code === 'BRIDGE_BATCH_UNSUPPORTED' && !submittedAny) {
+          log.warn('当前下载桥插件不支持批量提交，回落为逐张提交（无法并行下载）');
+          return pushTweetViaBridgeSerial(tweet, options, tasks, tags, folders, preWarning);
+        }
+        for (const entry of entries.slice(chunkStart)) {
+          failed += 1;
+          processed += 1;
+          serializeFailure(err);
+          emitProgress(null);
+        }
+        break;
       }
-      return finish();
-    }
+      submittedAny = true;
+      let chunkUncertain = false;
 
-    await Promise.all(entries.map(async (entry, position) => {
+      await Promise.all(chunk.map(async (entry, position) => {
       const { task, taskIndex } = entry;
       let state = initialStates[position];
       let currentTask = state;
@@ -3285,12 +3296,43 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
           state = await bridge.getTask(taskId);
         }
       } catch (err) {
+        const terminalStatus = ['done', 'failed', 'canceled'].includes(String((currentTask && currentTask.status) || '').toLowerCase());
+        if (!terminalStatus) chunkUncertain = true;
         failed += 1;
         serializeFailure(err, currentTask && currentTask.id);
         processed += 1;
         emitProgress(latestInfo);
       }
     }));
+
+      if (chunkUncertain) {
+        // 还有任务可能在实际下载或入库：继续提交后续媒体会打乱组内顺序，且可能重复入库。
+        const pending = entries.slice(chunkStart + chunk.length);
+        if (pending.length > 0) {
+          const holdError = createBridgeError('前一批媒体尚未确认结束（超时或状态不明），为避免入库顺序错乱，已停止提交剩余媒体；请先到 Eagle 下载桥面板确认任务状态后再重试', {
+            code: 'BRIDGE_PREVIOUS_UNCONFIRMED'
+          });
+          for (const entry of pending) {
+            failed += 1;
+            processed += 1;
+            serializeFailure(holdError);
+            emitProgress(null);
+          }
+        }
+        break;
+      }
+      if (stopped || (opts.shouldStop && opts.shouldStop())) {
+        stopped = true;
+        break;
+      }
+      if (chunkStart + chunk.length < entries.length && opts.isPaused) {
+        await pauseWait({ isPaused: opts.isPaused, shouldStop: opts.shouldStop });
+        if (opts.shouldStop && opts.shouldStop()) {
+          stopped = true;
+          break;
+        }
+      }
+    }
     return finish();
   };
 

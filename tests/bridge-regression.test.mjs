@@ -20,6 +20,10 @@ async function startFakeBridge(options = {}) {
   const token = options.token || 'bridge-test-token';
   const requests = [];
   let submitHandler = options.submit || (() => ({ status: 202, body: { ok: true, task: { id: 'job-1', status: 'queued' } } }));
+  let batchHandler = options.batch ? (typeof options.batch === 'function' ? options.batch : (body) => ({
+    status: 202,
+    body: { ok: true, tasks: (body.tasks || []).map((task, index) => ({ id: `batch-${index}`, status: 'queued', groupIndex: index })) }
+  })) : null;
   let pollHandler = options.poll || (() => ({ status: 200, body: { ok: true, task: { id: 'job-1', status: 'done', itemId: 'item-1' } } }));
   let cancelHandler = options.cancel || (() => ({ status: 200, body: { ok: true, task: { status: 'canceled' } } }));
   const server = http.createServer(async (req, res) => {
@@ -37,6 +41,8 @@ async function startFakeBridge(options = {}) {
       result = { status: 401, body: { ok: false, error: { code: 'UNAUTHORIZED', message: '无效的下载桥令牌' } } };
     } else if (req.method === 'POST' && req.url === '/tasks') {
       result = await submitHandler(body, record);
+    } else if (req.method === 'POST' && req.url === '/tasks/batch' && batchHandler) {
+      result = await batchHandler(body, record);
     } else if (req.method === 'GET' && /^\/tasks\/[^/]+$/.test(req.url)) {
       const id = decodeURIComponent(req.url.slice('/tasks/'.length));
       result = await pollHandler(id, record);
@@ -55,6 +61,7 @@ async function startFakeBridge(options = {}) {
     url: `http://127.0.0.1:${port}`,
     requests,
     setSubmit(fn) { submitHandler = fn; },
+    setBatch(fn) { batchHandler = fn; },
     setPoll(fn) { pollHandler = fn; },
     setCancel(fn) { cancelHandler = fn; },
     close: () => new Promise((resolve) => server.close(resolve))
@@ -375,6 +382,115 @@ test('直推入库确认区分排队与下载完成：size=0 继续等，size>0 
   assert.ok(Date.now() - started >= 20, '始终 size=0 时先等 readyTimeoutMs，再按兼容兜底继续');
 });
 
+test('桥批量路径：单推文一次整批提交，并行轮询并按原图顺序确认入库', async () => {
+  const bridge = await startFakeBridge({
+    batch: true,
+    poll(id) {
+      return { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: `item-${id}` } } };
+    }
+  });
+  try {
+    const env = loadUserscript({
+      downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token',
+      bridgeTimeoutSeconds: 30, skipExisting: false, tags: ['批量标签'], folderId: 'folder-batch'
+    });
+    const { api } = env;
+    let directCalled = 0;
+    api.eagle.addFromURL = async () => { directCalled += 1; throw new Error('桥模式不应直推'); };
+    const tweet = makeTweet({ id: '246813579', media: [photo('batchAAA'), photo('batchBBB'), photo('batchCCC')] });
+    const progress = [];
+    const result = await api.pushTweet(tweet, { silent: true, onProgress: (p) => progress.push(p) });
+    assert.equal(result.ok, true);
+    assert.equal(result.bridge, true);
+    assert.equal(result.saved, 3);
+    assert.equal(result.failed, 0);
+    assert.equal(result.doneTasks.length, 3);
+    assert.equal(result.committed.length, 3);
+    assert.equal(directCalled, 0);
+    assert.deepEqual(Array.from(result.committed, (task) => task.url.match(/batch[ABC]{3}/)[0]), ['batchAAA', 'batchBBB', 'batchCCC']);
+
+    const posts = bridge.requests.filter((r) => r.method === 'POST');
+    assert.equal(posts.length, 1, '同一条推文只应提交一次批量请求');
+    assert.equal(posts[0].path, '/tasks/batch');
+    assert.equal(posts[0].headers.authorization, 'Bearer bridge-test-token');
+    assert.equal(posts[0].headers['content-type'], 'application/json');
+    assert.equal(posts[0].body.tasks.length, 3);
+    assert.deepEqual(posts[0].body.tasks.map((task) => task.name && task.url.match(/batch[ABC]{3}/)[0]), ['batchAAA', 'batchBBB', 'batchCCC']);
+    for (const task of posts[0].body.tasks) {
+      assert.ok(Array.isArray(task.folders) && task.folders.length === 1);
+      assert.deepEqual(task.tags, ['批量标签']);
+      assert.equal(task.website, 'https://x.com/alice/status/246813579');
+      assert.equal(Object.hasOwn(task, 'bookmarkURL'), false);
+      assert.equal(task.headers.Referer, 'https://x.com/');
+    }
+    const gets = bridge.requests.filter((r) => r.method === 'GET');
+    assert.deepEqual(gets.map((r) => r.path).sort(), ['/tasks/batch-0', '/tasks/batch-1', '/tasks/batch-2']);
+    const doneEvents = progress.filter((p) => p.bridge && p.bridge.status === 'done');
+    assert.deepEqual([...new Set(doneEvents.map((p) => p.bridge.taskId))].sort(), ['batch-0', 'batch-1', 'batch-2']);
+    assert.equal(doneEvents.at(-1).saved, 3);
+    assert.equal(doneEvents.at(-1).done, 3);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥批量路径：组内某张 failed 不阻塞其余轮询，只计真实 done 入库并保持提交单据顺序', async () => {
+  const bridge = await startFakeBridge({
+    batch: true,
+    poll(id) {
+      if (id === 'batch-1') {
+        return { status: 200, body: { ok: true, task: { id, status: 'failed', error: { code: 'DOWNLOAD_FAILED', message: '模拟单张失败' } } } };
+      }
+      return { status: 200, body: { ok: true, task: { id, status: 'done', progress: 1, itemId: `item-${id}` } } };
+    }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 30, skipExisting: false });
+    const tweet = makeTweet({ id: '135792468', media: [photo('batchAAA'), photo('batchBBB'), photo('batchCCC')] });
+    const result = await env.api.pushTweet(tweet, { silent: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.saved, 2);
+    assert.equal(result.failed, 1);
+    assert.equal(result.processed, 3);
+    assert.equal(result.committed.length, 2);
+    assert.deepEqual(Array.from(result.committed, (task) => task.url.match(/batch[ABC]{3}/)[0]), ['batchAAA', 'batchCCC']);
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0], /模拟单张失败/);
+    assert.match(result.errors[0], /DOWNLOAD_FAILED/);
+    assert.match(result.errors[0], /batch-1/);
+    assert.match(result.firstError, /DOWNLOAD_FAILED|模拟单张失败|下载桥任务失败/);
+    assert.equal(bridge.requests.some((r) => r.method === 'POST' && r.path === '/tasks'), false);
+    const recordKey = [...env.kv.keys()].find((key) => key !== env.configKey);
+    assert.ok(recordKey);
+    assert.equal(env.kv.get(recordKey)['135792468'].length, 2, '只把真实入库的两张记为已推送');
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('桥批量路径：停止时取消组内待下载任务，取消终态不算入库', async () => {
+  const bridge = await startFakeBridge({
+    batch: true,
+    poll(id) { return { status: 200, body: { ok: true, task: { id, status: 'downloading', progress: 0.1 } } }; },
+    cancel(id) { return { status: 200, body: { ok: true, task: { id, status: 'canceled' } } }; }
+  });
+  try {
+    const env = loadUserscript({ downloadBridge: true, bridgeURL: bridge.url, bridgeToken: 'bridge-test-token', bridgeTimeoutSeconds: 30, skipExisting: false });
+    let stop = false;
+    const result = await env.api.pushTweet(makeTweet({ id: '975318642', media: [photo('batchAAA'), photo('batchBBB'), photo('batchCCC')] }), {
+      silent: true, shouldStop: () => stop, onProgress: (p) => { if (p.bridge) stop = true; }
+    });
+    assert.equal(result.stopped, true);
+    assert.equal(result.saved, 0);
+    assert.equal(result.failed, 3);
+    assert.equal(result.committed.length, 0);
+    const cancels = bridge.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/cancel'));
+    assert.deepEqual(cancels.map((r) => r.path).sort(), ['/tasks/batch-0/cancel', '/tasks/batch-1/cancel', '/tasks/batch-2/cancel']);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('桥成功路径：Bearer 鉴权、完整载荷、状态轮询到 done 才计入库、不调用原直推', async () => {
   let seqNo = 0;
   const sequences = new Map();
@@ -509,7 +625,8 @@ test('桥地址/令牌异常：401、缺失令牌、不可达都明确失败且�
     assert.match(bad.firstError, /下载桥令牌错误或缺失/);
     assert.match(bad.firstError, /HTTP 401/);
     assert.match(bad.firstError, /UNAUTHORIZED/);
-    assert.equal(bridge.requests.filter((r) => r.path === '/tasks').length, 1);
+    assert.equal(bridge.requests.filter((r) => r.method === 'POST').length, 1);
+    assert.equal(bridge.requests.filter((r) => r.method === 'POST')[0].path, '/tasks/batch');
     assert.equal(bridge.requests.some((r) => r.method === 'GET'), false);
     assert.equal(env401.logs.map((line) => line.text).join('\n').includes('wrong-token'), false);
 

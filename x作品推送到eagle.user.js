@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.9.0
+// @version      1.10.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -1784,6 +1784,29 @@
       return task;
     },
 
+    async createTasks(payloads) {
+      const settings = this.getSettings();
+      let parsed;
+      try {
+        parsed = await this.request(settings, 'POST', '/tasks/batch', { tasks: payloads }, { action: '批量提交任务' });
+      } catch (err) {
+        // 旧版插件没有 /tasks/batch：它会把 batch 当成任务 ID 返回 405，也可能返回 404。
+        // 只有明确「接口不存在」才降级串行；鉴权、网络及其他错误照常报告，避免重复提交。
+        if (err && (err.httpStatus === 404 || err.httpStatus === 405 || ['NOT_FOUND', 'METHOD_NOT_ALLOWED', 'HTTP_404', 'HTTP_405'].includes(err.code))) {
+          throw createBridgeError('当前下载桥插件不支持整批提交，需要升级插件', { code: 'BRIDGE_BATCH_UNSUPPORTED' });
+        }
+        throw err;
+      }
+      const tasks = parsed && parsed.tasks;
+      if (!Array.isArray(tasks) || tasks.length !== payloads.length || tasks.some((task) => !task || typeof task !== 'object' || !task.id)) {
+        throw createBridgeError('下载桥接受了批量提交，但没有按提交顺序返回全部任务 ID，无法安全跟踪入库状态，请升级插件并到下载桥面板核对', { code: 'BRIDGE_BAD_RESPONSE' });
+      }
+      if (new Set(tasks.map((task) => String(task.id))).size !== tasks.length) {
+        throw createBridgeError('下载桥批量响应包含重复的任务 ID，无法安全跟踪入库状态，请到下载桥面板核对', { code: 'BRIDGE_BAD_RESPONSE' });
+      }
+      return tasks;
+    },
+
     async getTask(id) {
       const settings = this.getSettings();
       const taskId = String(id || '');
@@ -2886,7 +2909,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
    * 下载桥模式：逐个媒体提交并轮询到插件确认 done。只有 done 才计入已入库；
    * 不复用原直推的下载与入库确认。
    */
-  const pushTweetViaBridge = async (tweet, options, tasks, tags, folders, preWarning) => {
+  const pushTweetViaBridgeSerial = async (tweet, options, tasks, tags, folders, preWarning) => {
     const opts = options || {};
     const silent = opts.silent === true;
     const total = tasks.length;
@@ -3057,6 +3080,218 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks,
       stopped, processed, total, bridge: true, firstError, errors, warnings
     };
+  };
+
+  /**
+   * 下载桥模式（插件 0.3.0+）：同一推文的媒体整批提交，由插件并行下载、
+   * 严格按提交顺序写入 Eagle；脚本并发轮询，所有任务均确认 done 才算成功。
+   * 旧插件没有批量接口时退回原串行流程，原有直推模式不受影响。
+   */
+  const pushTweetViaBridge = async (tweet, options, tasks, tags, folders, preWarning) => {
+    const opts = options || {};
+    const silent = opts.silent === true;
+    const total = tasks.length;
+    const outcomes = new Array(total);
+    let saved = 0;
+    let skipped = 0;
+    let failed = 0;
+    let firstError = '';
+    let processed = 0;
+    let stopped = false;
+    const errors = [];
+    const warnings = preWarning ? [String(preWarning)] : [];
+    const emitProgress = (bridgeInfo) => {
+      if (typeof opts.onProgress !== 'function') return;
+      try {
+        const progress = { done: processed, total, saved, skipped, failed, stopped: false };
+        if (bridgeInfo) progress.bridge = Object.assign({}, bridgeInfo);
+        opts.onProgress(progress);
+      } catch (err) {
+        log.debug('bridge push progress failed', err);
+      }
+    };
+    const showBridgeProgress = (info) => {
+      if (silent) return;
+      showToast(`正在通过下载桥推送到 Eagle（已完成 ${processed}/${total}，当前：${formatBridgeTaskProgress(info)}）...`, 60000);
+    };
+    const serializeFailure = (err, taskId) => {
+      const failure = formatBridgeError(err, taskId);
+      firstError = firstError || failure;
+      errors.push(failure);
+      log.error('bridge push failed', {
+        taskId: (err && err.taskId) || taskId || undefined,
+        code: (err && err.code) || 'BRIDGE_ERROR',
+        message: String((err && err.message) || err)
+      });
+    };
+    const finish = () => {
+      const committed = outcomes.filter((outcome) => outcome && outcome.type === 'saved').map((outcome) => outcome.task);
+      const skippedTasks = outcomes.filter((outcome) => outcome && outcome.type === 'skipped').map((outcome) => outcome.task);
+      const doneTasks = committed.concat(skippedTasks);
+      if (doneTasks.length > 0) recordPushedTasks(tweet, doneTasks);
+      if (!silent) {
+        const parts = [];
+        if (saved > 0) parts.push(`${saved} 成功`);
+        if (skipped > 0) parts.push(`${skipped} 跳过`);
+        if (failed > 0) parts.push(`${failed} 失败`);
+        const summary = parts.length > 0 ? parts.join('，') : '未处理任何任务';
+        const warningText = warnings.length > 0 ? `；提示：${warnings.join('；')}` : '';
+        if (stopped) {
+          showToast(`⚠️ 下载桥推送已停止：${summary}${failed > 0 ? `；${firstError || '未知原因'}` : ''}${warningText}`, 10000);
+        } else if (failed > 0 && saved === 0) {
+          showToast(`❌ 下载桥推送失败：${summary}；${firstError || '未知原因'}${warningText}`, 10000);
+        } else if (failed > 0) {
+          showToast(`⚠️ 下载桥部分完成：${summary}；失败原因：${firstError || '未知'}${warningText}`, 10000);
+        } else {
+          showToast(`✅ 下载桥处理完成：${summary}${warningText}`, 4000);
+        }
+      }
+      return {
+        ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks,
+        stopped, processed, total, bridge: true, firstError, errors, warnings
+      };
+    };
+    // 不合法地址沿用逐条校验与失败统计，不在脚本里重复实现直推/串行的错误规则。
+    if (tasks.some((task) => validateBridgeTaskUrl(task && task.url))) {
+      return pushTweetViaBridgeSerial(tweet, options, tasks, tags, folders, preWarning);
+    }
+    if (!silent) showToast(`正在通过下载桥推送到 Eagle（0/${total}）...`, 60000);
+    const entries = [];
+    for (let taskIndex = 0; taskIndex < total; taskIndex++) {
+      const task = tasks[taskIndex];
+      if (opts.isPaused) {
+        await pauseWait({ isPaused: opts.isPaused, shouldStop: opts.shouldStop });
+      }
+      if (opts.shouldStop && opts.shouldStop()) {
+        stopped = true;
+        break;
+      }
+      let shouldSkip = false;
+      if (config.skipExisting !== false) {
+        try {
+          shouldSkip = await eagle.findExisting(task, { fresh: true });
+        } catch (err) {
+          const warning = '原生 Eagle API 查重不可用，本次下载桥模式已跳过查重并继续推送（可能重复入库）';
+          if (!warnings.includes(warning)) warnings.push(warning);
+          log.warn(warning, { code: err && err.code, message: String((err && err.message) || err) });
+        }
+      }
+      if (shouldSkip) {
+        skipped += 1;
+        processed += 1;
+        outcomes[taskIndex] = { type: 'skipped', task };
+        emitProgress(null);
+      } else {
+        entries.push({ task, taskIndex, payload: buildBridgeTaskPayload(task, tags, folders) });
+      }
+    }
+    if (entries.length === 0) return finish();
+
+    let initialStates;
+    try {
+      initialStates = await bridge.createTasks(entries.map((entry) => entry.payload));
+    } catch (err) {
+      if (err && err.code === 'BRIDGE_BATCH_UNSUPPORTED') {
+        log.warn('当前下载桥插件不支持批量提交，回落为逐张提交（无法并行下载）');
+        return pushTweetViaBridgeSerial(tweet, options, tasks, tags, folders, preWarning);
+      }
+      for (const entry of entries) {
+        failed += 1;
+        processed += 1;
+        serializeFailure(err);
+        emitProgress(null);
+      }
+      return finish();
+    }
+
+    await Promise.all(entries.map(async (entry, position) => {
+      const { task, taskIndex } = entry;
+      let state = initialStates[position];
+      let currentTask = state;
+      let latestInfo = null;
+      let cancelSettled = false;
+      let cancelError = null;
+      let importingNotice = false;
+      const timeoutSeconds = normalizeBridgeTimeoutSeconds(config.bridgeTimeoutSeconds);
+      const deadline = Date.now() + timeoutSeconds * 1000;
+      try {
+        for (;;) {
+          currentTask = state;
+          const taskId = String(state.id || currentTask.id || '');
+          const status = String(state.status || '').toLowerCase();
+          const info = getBridgeTaskProgress(Object.assign({}, state, { id: taskId }));
+          latestInfo = info;
+          emitProgress(info);
+          showBridgeProgress(info);
+          if (status === 'done') {
+            if (!state.itemId) {
+              throw createBridgeError('下载桥把任务标记为 done，但没有返回 itemId，无法确认已入库；请查看插件状态和 Eagle 素材库', {
+                code: 'BRIDGE_BAD_RESPONSE', taskId, status
+              });
+            }
+            saved += 1;
+            outcomes[taskIndex] = { type: 'saved', task };
+            eagle.lookupCache.delete(eagle.normalizeUrl(task.website) || task.website);
+            processed += 1;
+            emitProgress(info);
+            return;
+          }
+          if (status === 'failed') {
+            const failure = state.error && typeof state.error === 'object' ? state.error : {};
+            throw createBridgeError(`下载桥任务失败：${String(failure.message || '插件未提供失败详情')}`, {
+              code: String(failure.code || 'BRIDGE_TASK_FAILED'), taskId, status
+            });
+          }
+          if (status === 'canceled') {
+            throw createBridgeError('下载桥任务已取消，素材未入库', { code: 'BRIDGE_TASK_CANCELED', taskId, status });
+          }
+          if (!['queued', 'downloading', 'importing'].includes(status)) {
+            throw createBridgeError(`下载桥返回了无法识别的任务状态：${status || '(空)'}`, {
+              code: 'BRIDGE_BAD_RESPONSE', taskId, status
+            });
+          }
+          const stopNow = Boolean(opts.shouldStop && opts.shouldStop());
+          if (stopNow) stopped = true;
+          // 同组后续任务下载完成但排队入库时仍是 downloading；插件支持取消并清理临时文件。
+          if (stopNow && !cancelSettled && (status === 'queued' || status === 'downloading')) {
+            try {
+              const cancelResult = await bridge.cancelTask(taskId);
+              cancelSettled = true;
+              if (cancelResult.notCancellable) {
+                log.warn('下载桥任务已进入入库阶段，无法取消，继续等待最终入库结果', { taskId });
+              } else if (cancelResult.task) {
+                state = Object.assign({}, state, cancelResult.task, { id: taskId });
+                continue;
+              } else {
+                state = Object.assign({}, state, { cancelRequested: true });
+                continue;
+              }
+            } catch (err) {
+              cancelError = err;
+              log.warn('下载桥取消请求失败，将在下一轮重试', { taskId, code: err && err.code, message: String((err && err.message) || err) });
+            }
+          }
+          if (status === 'importing' && stopNow && !importingNotice) {
+            importingNotice = true;
+            log.info('下载桥任务正在入库，停止请求将等待真实入库结果', { taskId });
+          }
+          if (Date.now() >= deadline) {
+            const cancelNote = cancelError ? `；停止时的取消请求也失败：${formatBridgeError(cancelError, taskId)}` : '';
+            throw createBridgeError(`等待下载桥任务完成超时（已等待 ${timeoutSeconds} 秒，最后状态：${bridgeStatusLabel(status)}）。任务可能仍在 Eagle 中处理，请到 Eagle 下载桥面板查看；可调大脚本设置中的“下载桥超时”再试，重试前先确认插件任务以免重复推送${cancelNote}`, {
+              code: 'BRIDGE_TIMEOUT', taskId, status
+            });
+          }
+          await sleep(bridge.pollIntervalMs);
+          state = await bridge.getTask(taskId);
+        }
+      } catch (err) {
+        failed += 1;
+        serializeFailure(err, currentTask && currentTask.id);
+        processed += 1;
+        emitProgress(latestInfo);
+      }
+    }));
+    return finish();
   };
 
   // ── 直推图片预取 ──

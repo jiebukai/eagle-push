@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            抖音作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         3.3.0
+// @version         4.0.0
 // @description     把抖音作品（视频/图集）推送到 Eagle 素材库，可选目标文件夹与标签；仅推送 Eagle，不含本地下载
 // @author          jiebukai
 // @match           https://*.douyin.com/*
@@ -1238,33 +1238,6 @@ return (${body})`
       maxLength: getMaxLength(options.maxLength)
     };
   }
-  function normalizeFilename(name, options = {}) {
-    const {replacementChar, maxLength} = normalizeOptions(options);
-    const raw = typeof name === 'string' ? name : '';
-    const lastDotIndex = raw.lastIndexOf('.');
-    const possibleExt = lastDotIndex > 0 && lastDotIndex < raw.length - 1 ? raw.slice(lastDotIndex + 1) : '';
-    const hasExtension = /[^\s.]/.test(possibleExt);
-    const rawBase = hasExtension ? raw.slice(0, lastDotIndex) : raw;
-    const rawExt = hasExtension ? possibleExt : '';
-    const cleanExt = rawExt
-      ? cleanSegment(rawExt, {
-          replacementChar,
-          replaceDots: false,
-          allowReserved: false,
-          maxLength
-        })
-      : '';
-    const cleanBase = cleanSegment(rawBase, {
-      replacementChar,
-      replaceDots: false,
-      allowReserved: true,
-      maxLength: Math.max(1, maxLength - (cleanExt ? cleanExt.length + 1 : 0))
-    });
-    if (!cleanBase && !cleanExt) return DEFAULT_FALLBACK;
-    if (!cleanExt) return cleanBase;
-    if (!cleanBase) return '.' + cleanExt;
-    return `${cleanBase}.${cleanExt}`;
-  }
   function normalizeBasename(name, options = {}) {
     const {replacementChar, maxLength} = normalizeOptions(options);
     const raw = typeof name === 'string' ? name : '';
@@ -1300,15 +1273,6 @@ return (${body})`
       return pathname ? decodeURIComponent(pathname) : 'download';
     } catch {
       return 'download';
-    }
-  }
-  // ─── src/utils/storage.ts · localStorage 安全读写 ────────────────────
-  function trySetLocalStorage(key, value) {
-    try {
-      localStorage.setItem(key, value);
-      return true;
-    } catch {
-      return false;
     }
   }
   /* ══════════════════════ 第三方依赖：preact/jsx-runtime ══════════════
@@ -3478,7 +3442,7 @@ return (${body})`
     });
   };
   // ─── src/core/eagle/EagleClient.ts · Eagle 本地 API 客户端 ──────────
-  var _EagleClient, getEagleClient, eagleClientSingleton, EAGLE_DEFAULT_BASE_URL, EAGLE_API_MAP, EAGLE_MEDIA_HOSTS;
+  var getEagleClient, eagleClientSingleton, EAGLE_DEFAULT_BASE_URL, EAGLE_API_MAP, EAGLE_MEDIA_HOSTS;
   EAGLE_DEFAULT_BASE_URL = 'http://127.0.0.1:41595';
   // 文件夹树缓存有效期：Eagle 里改名/删文件夹后，最长这么久一定会重新拉取
   var FOLDER_TREE_TTL_MS = 10 * 1e3;
@@ -3815,23 +3779,6 @@ return (${body})`
       this.tagNames = Array.from(names).sort((a, b) => a.localeCompare(b, 'zh-CN'));
       return this.tagNames;
     }
-    /**
-     * 把文件夹 id 翻译成 “父级/子级” 形式的可读路径。
-     */
-    findFolderPath(folderId) {
-      const target = String(folderId || '');
-      if (!target) return '';
-      const walk = (nodes, prefix) => {
-        for (const node of Array.isArray(nodes) ? nodes : []) {
-          const path = prefix ? `${prefix}/${node.name}` : node.name;
-          if (node.id === target) return path;
-          const found = walk(node.children, path);
-          if (found) return found;
-        }
-        return '';
-      };
-      return walk(this.folderTree || [], '');
-    }
     /** 在文件夹树里按 id 找节点 */
     static findFolderById(nodes, id) {
       const target = String(id || '');
@@ -4081,23 +4028,8 @@ return (${body})`
     }
     return eagleClientSingleton;
   };
-  function parseMimeType(contentType) {
-    return contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  }
-  function sanitizeFileExtension(ext) {
-    return ext.match(/[a-z0-9]+/i)?.[0].toLowerCase() ?? '';
-  }
   // ─── src/core/download/Downloader.ts · 推送器（统一推送到 Eagle） ─────────
   class Downloader {
-    /**
-     * 根据配置使用不同的下载器
-     */
-    /**
-     * 推送到 Eagle（唯一保留的分发路径）
-     */
-    async download_one_url(url, filename_input, options = {}) {
-      return this.eagle_push(url, filename_input, options);
-    }
     /**
      * 推送到 Eagle
      *
@@ -4275,32 +4207,6 @@ return (${body})`
       if (media?.awemeId)
         lines.push(`[dy-dl] aweme:${media.awemeId}${meta.mediaType ? ` type:${meta.mediaType}` : ''}`);
       return lines.filter(Boolean).join('\n');
-    }
-    /**
-     * 下载文件，根据所有 url 逐一尝试下载
-     */
-    async download_file_with_error(source, filename_input = '', fallback_src = [], options = {}) {
-      let url_sources = [source, ...fallback_src].filter((x2) => typeof x2 === 'string' && x2.length > 0);
-      url_sources = Array.from(new Set(url_sources));
-      const attemptOptions = {
-        ...options,
-        candidateUrls: url_sources
-      };
-      let error_msg = '';
-      for (const url of url_sources) {
-        const r3 = await this.download_one_url(url, filename_input, attemptOptions);
-        error_msg = error_msg || r3.error_msg;
-        if (r3.ok)
-          return {
-            ok: true,
-            error_msg: '',
-            skipped: !!r3.skipped
-          };
-      }
-      return {
-        ok: false,
-        error_msg
-      };
     }
   }
   function renderHtml(html) {
@@ -4511,32 +4417,6 @@ return (${body})`
         document.documentElement
       );
     }
-    async scrollPageOnce() {
-      const container = this._findScrollContainer();
-      if (!container) return false;
-      const isDoc =
-        container === document.body ||
-        container === document.documentElement ||
-        container === document.scrollingElement;
-      const beforeTop = isDoc ? window.scrollY : container.scrollTop;
-      const clientHeight = isDoc ? window.innerHeight : container.clientHeight;
-      const scrollHeight = container.scrollHeight;
-      const maxTop = Math.max(0, scrollHeight - clientHeight);
-      const nextTop = Math.min(beforeTop + Math.max(clientHeight * 0.85, 480), maxTop);
-      if (nextTop <= beforeTop + 4) return false;
-      if (isDoc)
-        window.scrollTo({
-          top: nextTop,
-          behavior: 'smooth'
-        });
-      else
-        container.scrollTo({
-          top: nextTop,
-          behavior: 'smooth'
-        });
-      await new Promise((r3) => setTimeout(r3, 1200));
-      return true;
-    }
   }
   ProfileDataService.FEED_CARD_SELECTOR =
     '.waterfall-videoCardContainer[href], [href*="/video/"][target="_blank"], [href*="/note/"][target="_blank"]';
@@ -4682,25 +4562,6 @@ return (${body})`
       Config.global.events.on('config_change', this._on_config_change.bind(this));
       // 筛选条件变化时全量重算隐藏层（chip 点击 / 首次加载都走这里）
       feedFilter.events.on('change', () => this.applyFeedFilter());
-    }
-    /**
-     * 渲染 HTML 字符串为 DOM 元素
-     */
-    static render_html(html) {
-      const div = document.createElement('div');
-      div.innerHTML = html.trim();
-      return div.children[0];
-    }
-    /** 从节点向上遍历 DOM 树查找 img 元素 */
-    static findImage(node) {
-      let img;
-      let current = node;
-      while (current) {
-        img = current.querySelector('img');
-        if (img) return img;
-        current = current.parentElement instanceof HTMLElement ? current.parentElement : null;
-      }
-      return null;
     }
     /** 配置变更时同步卡片选择器和快捷键提示 */
     _on_config_change() {
@@ -5320,13 +5181,6 @@ return (${body})`
       return chain;
     }
     /**
-     * 取卡片所在的最外层包裹（列表项），供清理痕迹时定位；整条链见 _filterItemChain。
-     */
-    _filterItemOf(card) {
-      const chain = this._filterItemChain(card);
-      return chain.length ? chain[chain.length - 1] : null;
-    }
-    /**
      * 取卡片所在的列表容器（里面装着多张卡的最近一层，通常是 ul）。
      * 收起模式下要接管这一层的排版，否则抖音按 nth-child 清零列尾边距会把行排歪。
      */
@@ -5863,9 +5717,6 @@ return (${body})`
       return null;
     }
   }
-  function isNewPlayer(player) {
-    return Boolean(player?._config?._config?.pluginsConfig);
-  }
   function readPlayerMedia(player) {
     if (!player) return null;
     try {
@@ -5895,22 +5746,6 @@ return (${body})`
       if (video) return video;
     }
     return document.querySelector('video');
-  }
-  function readPlayerVideoSize(player) {
-    const media = readPlayerMedia(player);
-    const video = media?.video;
-    if (video?.width && video?.height)
-      return {
-        width: video.width,
-        height: video.height
-      };
-    const videoEl = readPlayerVideoElement(player);
-    if (videoEl?.videoWidth && videoEl?.videoHeight)
-      return {
-        width: videoEl.videoWidth,
-        height: videoEl.videoHeight
-      };
-    return null;
   }
   function subscribePlayer(player, handler) {
     try {
@@ -6315,11 +6150,11 @@ return (${body})`
             continue;
           }
           for (const job of jobs) {
-            const dl = await this.downloader.download_file_with_error(job.urls[0], job.name, job.urls, {
-              silent: !alertOnFail || isEaglePush,
+            const dl = await this.downloader.eagle_push(job.urls[0], job.name, {
               media,
               mediaType: job.type,
-              downloaderOverride,
+              candidateUrls: job.urls,
+              _dyBatchId: options._dyBatchId,
               strictOrder: options.strictOrder === true
             });
             if (dl.ok) {
@@ -6360,11 +6195,11 @@ return (${body})`
       const video_urls = this._get_video_urls(video);
       let lastError;
       if (video_urls.length > 0) {
-        const dl = await this.downloader.download_file_with_error(video_urls[0], filename_base, video_urls, {
-          silent: !alertOnFail || isEaglePush,
+        const dl = await this.downloader.eagle_push(video_urls[0], filename_base, {
           media,
           mediaType: 'video',
-          downloaderOverride,
+          candidateUrls: video_urls,
+          _dyBatchId: options._dyBatchId,
           strictOrder: options.strictOrder === true
         });
         if (dl.ok) {
@@ -6926,10 +6761,6 @@ return (${body})`
       color: theme.colors.textDim,
       fontSize: '12px'
     })
-  };
-  var clampConcurrency = (value) => {
-    const next = Number.isFinite(value) ? Math.floor(value) : 1;
-    return Math.min(Math.max(next, 1), 5);
   };
   var formatModalFileSize = (bytes) => {
     if (!bytes || bytes <= 0) return '-';

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            微博作品推送到eagle
 // @namespace       https://github.com/jiebukai/eagle-push
-// @version         1.3.0
+// @version         2.0.0
 // @description     把微博作品（图集 / 视频 / 动图）推送到 Eagle 素材库：可选目标文件夹与标签、可按作者名归类、支持快捷键与当前页批量推送、自动跳过已推送过的素材
 // @author          jiebukai
 // @match           https://weibo.com/*
@@ -94,6 +94,11 @@
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  function getXhr() {
+    if (typeof GM_xmlhttpRequest === "function") return GM_xmlhttpRequest;
+    return typeof GM !== "undefined" && GM && typeof GM.xmlHttpRequest === "function" ? GM.xmlHttpRequest : null;
+  }
+
   function h(tag, attrs, children) {
     const node = document.createElement(tag);
     if (attrs) {
@@ -104,8 +109,6 @@
           Object.assign(node.style, value);
         } else if (key === "text") {
           node.textContent = String(value);
-        } else if (key === "html") {
-          node.innerHTML = String(value);
         } else if (key === "checked" || key === "value" || key === "disabled" || key === "selected") {
           // 这些是 property 语义：用 setAttribute 只在初始渲染生效，读回来还是旧值
           try {
@@ -172,6 +175,7 @@
   /** 从链接或属性里抠出微博 id（mblogid 或 idstr） */
   const ID_NUMERIC = /^\d{8,}$/;           // 微博数字 id（idstr / mid）
   const ID_MBLOG = /^[A-Za-z0-9]{6,12}$/;  // 字母数字短 id（mblogid）
+  const MBLOG_PATH_RE = /weibo\.com\/(?:u\/)?\d+\/([A-Za-z0-9]{6,})\/?(?:[?#]|$)/;
 
   /**
    * 从链接里抠出微博 id。
@@ -184,7 +188,7 @@
     const m =
       raw.match(/\/(?:status|detail)\/([A-Za-z0-9]+)/) ||
       raw.match(/[?&](?:id|mid)=([A-Za-z0-9]+)/) ||
-      raw.match(/weibo\.com\/(?:u\/)?\d+\/([A-Za-z0-9]{6,})\/?(?:[?#]|$)/);
+      raw.match(MBLOG_PATH_RE);
     return m ? m[1] : "";
   }
 
@@ -361,10 +365,6 @@
       });
     }
 
-    // 动图为 "image" 模式时，去掉动图对应的视频项
-    if (animatedMode === "image") {
-      return items.filter((it) => it.role !== "animated");
-    }
     return items;
   }
 
@@ -440,7 +440,7 @@
    * 缺 X-XSRF-TOKEN（微博前端会从 cookie 的 XSRF-TOKEN 读一份放进请求头）、
    * Referer、X-Requested-With 时，接口常直接返回 403。
    */
-  function weiboApiHeaders(url) {
+  function weiboApiHeaders() {
     const headers = {
       Accept: "application/json, text/plain, */*",
       "X-Requested-With": "XMLHttpRequest",
@@ -453,12 +453,7 @@
 
   function gmGetText(url, headers, timeout) {
     return new Promise((resolve, reject) => {
-      const xhr =
-        typeof GM_xmlhttpRequest === "function"
-          ? GM_xmlhttpRequest
-          : typeof GM !== "undefined" && GM && typeof GM.xmlHttpRequest === "function"
-            ? GM.xmlHttpRequest
-            : null;
+      const xhr = getXhr();
       if (!xhr) {
         reject(new Error("GM_xmlhttpRequest 不可用"));
         return;
@@ -494,7 +489,7 @@
    * 跨域时优先 GM_xmlhttpRequest；两条通道互为兜底。
    */
   function httpGetText(url) {
-    const headers = weiboApiHeaders(url);
+    const headers = weiboApiHeaders();
     let sameOrigin = false;
     try {
       sameOrigin = new URL(url).origin === location.origin;
@@ -625,12 +620,7 @@
     }
 
     static request(option) {
-      const xhr =
-        typeof GM_xmlhttpRequest === "function"
-          ? GM_xmlhttpRequest
-          : typeof GM !== "undefined" && GM && typeof GM.xmlHttpRequest === "function"
-            ? GM.xmlHttpRequest
-            : null;
+      const xhr = getXhr();
       if (!xhr) throw new Error("GM_xmlhttpRequest 不可用");
       return new Promise((resolve, reject) => {
         xhr({
@@ -723,16 +713,14 @@
       return nodes.map(nested);
     }
 
-    async getFolders(force) {
-      if (!force && Array.isArray(this.folderTree)) return this.folderTree;
+    async fetchAllPages(key, limit) {
       const style = await this.getApiStyle();
       const all = [];
       if (style === "v2") {
-        const limit = 200;
         let offset = 0;
         let total = 0;
         do {
-          const response = await this.callApi("folderList", { offset: offset, limit: limit });
+          const response = await this.callApi(key, { offset: offset, limit: limit });
           const page = EagleClient.extractListData(response);
           total = Number((response && response.data && response.data.total) || page.length || 0);
           all.push.apply(all, page);
@@ -740,9 +728,15 @@
           if (page.length === 0) break;
         } while (offset < total);
       } else {
-        const response = await this.callApi("folderList", {});
+        const response = await this.callApi(key, {});
         all.push.apply(all, EagleClient.extractListData(response));
       }
+      return all;
+    }
+
+    async getFolders(force) {
+      if (!force && Array.isArray(this.folderTree)) return this.folderTree;
+      const all = await this.fetchAllPages("folderList", 200);
       this.folderTree = EagleClient.buildFolderTree(all);
       return this.folderTree;
     }
@@ -754,17 +748,6 @@
         const chain = (parents || []).concat(node.name || "（未命名）");
         acc.push({ id: node.id, name: node.name || "（未命名）", depth: depth || 0, path: chain.join(" › ") });
         EagleClient.flattenFoldersWithPath(node.children, (depth || 0) + 1, chain, acc);
-      });
-      return acc;
-    }
-
-    static flattenFolders(nodes, depth, out) {
-      const acc = out || [];
-      (Array.isArray(nodes) ? nodes : []).forEach((node) => {
-        acc.push({ id: node.id, name: node.name, depth: depth || 0 });
-        if (Array.isArray(node.children) && node.children.length) {
-          EagleClient.flattenFolders(node.children, (depth || 0) + 1, acc);
-        }
       });
       return acc;
     }
@@ -795,24 +778,7 @@
 
     async getTags(force) {
       if (!force && Array.isArray(this.tagNames)) return this.tagNames;
-      const style = await this.getApiStyle();
-      const all = [];
-      if (style === "v2") {
-        const limit = 50;
-        let offset = 0;
-        let total = 0;
-        do {
-          const response = await this.callApi("tagList", { offset: offset, limit: limit });
-          const page = EagleClient.extractListData(response);
-          total = Number((response && response.data && response.data.total) || page.length || 0);
-          all.push.apply(all, page);
-          offset += limit;
-          if (page.length === 0) break;
-        } while (offset < total);
-      } else {
-        const response = await this.callApi("tagList", {});
-        all.push.apply(all, EagleClient.extractListData(response));
-      }
+      const all = await this.fetchAllPages("tagList", 50);
       this.tagNames = all
         .map((tag) => (typeof tag === "string" ? tag : tag && tag.name))
         .filter(Boolean);
@@ -987,7 +953,7 @@
       HH: timeParts.HH,
       mm: timeParts.mm,
       ss: timeParts.ss
-    }, ctx.status);
+    });
 
     try {
       if (cfg.skip_existing) {
@@ -1062,6 +1028,14 @@
       await sleep(120); // 轻微节流，避免连推过快
     }
     return stats;
+  }
+
+  function formatStatsToast(stats) {
+    const parts = [];
+    if (stats.saved) parts.push(stats.saved + " 成功");
+    if (stats.skipped) parts.push(stats.skipped + " 跳过");
+    if (stats.failed) parts.push(stats.failed + " 失败");
+    return "Eagle：" + (parts.join("，") || "没有可推送的素材") + (stats.error ? "\n" + stats.error : "");
   }
 
   /* ============================ 5. UI ============================ */
@@ -1336,18 +1310,6 @@
 
   /* ---------- 页面按钮注入 ---------- */
 
-  /**
-   * 页面上的“微博卡片”来源。
-   *
-   * 不能用裸 article —— 微博把 woo-panel-main / woo-panel-top 这类布局容器
-   * 也做成了 article，会把整块面板当成一条微博（表现为点一次按钮取到不相干的 id）。
-   * 最可靠的是带 mid 属性的帖子容器，另外兼容搜索页的 .card-wrap。
-   */
-  const CARD_SELECTORS = [
-    "[mid]",
-    ".card-wrap"
-  ];
-
   function isUsableId(id) {
     return ID_NUMERIC.test(id) || ID_MBLOG.test(id);
   }
@@ -1389,7 +1351,7 @@
       : [];
     for (let i = 0; i < headLinks.length; i += 1) {
       const href = String(headLinks[i].getAttribute("href") || "");
-      const m = href.match(/weibo\.com\/(?:u\/)?\d+\/([A-Za-z0-9]{6,})\/?(?:[?#]|$)/);
+      const m = href.match(MBLOG_PATH_RE);
       if (m) add(m[1]);
     }
 
@@ -1508,11 +1470,7 @@
       const stats = await pushStatus(payload.status, payload.raw, (done, total) => {
         btn.textContent = done + "/" + total;
       });
-      const parts = [];
-      if (stats.saved) parts.push(stats.saved + " 成功");
-      if (stats.skipped) parts.push(stats.skipped + " 跳过");
-      if (stats.failed) parts.push(stats.failed + " 失败");
-      toast("Eagle：" + (parts.join("，") || "没有可推送的素材") + (stats.error ? "\n" + stats.error : ""), 5000);
+      toast(formatStatsToast(stats), 5000);
     } catch (err) {
       warn("推送失败", err);
       toast("推送失败：" + ((err && err.message) || err), 6000);
@@ -1568,7 +1526,6 @@
     let keyword = "";
     let loading = true;
     let errorText = "";
-    let folders = [];
     let folderTreeNodes = [];
     // 折叠状态：存「被收起」的文件夹 id，默认只留一级
     const collapsedFolders = new Set();
@@ -1576,7 +1533,6 @@
     let pickedFolderId = opts.selectedFolderId || "";
     let pickedFolderName = "";
     let pickedTags = Array.isArray(opts.selectedTags) ? opts.selectedTags.slice() : [];
-    let folderNames = {};
 
     const search = h("input", { class: NS + "-pickSearch", type: "text", placeholder: isFolder ? "搜索文件夹…" : "搜索标签…" });
     let expandBtn = null;
@@ -1732,10 +1688,6 @@
           const tree = await client.getFolders();
           folderTreeNodes = tree;
           resetCollapsed();
-          folders = EagleClient.flattenFolders(tree, 0, []);
-          folderNames = {};
-          folders.forEach((f) => { folderNames[f.id] = f.name; });
-          folderNames[""] = "库根目录";
         } else {
           tags = (await client.getTags()).map((t) => String(t));
           pickedTags.forEach((name) => { if (tags.indexOf(name) < 0) tags.push(name); });
@@ -1853,11 +1805,7 @@
     try {
       const result = await fetchStatus(id);
       const stats = await pushStatus(result.status, result.raw);
-      const parts = [];
-      if (stats.saved) parts.push(stats.saved + " 成功");
-      if (stats.skipped) parts.push(stats.skipped + " 跳过");
-      if (stats.failed) parts.push(stats.failed + " 失败");
-      toast("Eagle：" + (parts.join("，") || "没有可推送的素材") + (stats.error ? "\n" + stats.error : ""), 5000);
+      toast(formatStatsToast(stats), 5000);
     } catch (err) {
       warn("推送失败", err);
       toast("推送失败：" + ((err && err.message) || err), 6000);
@@ -2049,7 +1997,7 @@
       true
     );
 
-    log("微博 Eagle 推送脚本已启动（v1.0.19）");
+    log("微博 Eagle 推送脚本已启动");
   }
 
   if (document.readyState === "loading") {

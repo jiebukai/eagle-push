@@ -743,7 +743,7 @@ test('严格顺序：上一件还没进 Eagle 素材库时不会推下一件', a
   sb.setTimeout = (fn) => { fn(); return 1; };
   const downloader = sb.__dyPush.downloadManager().mediaHandler.downloader;
   const media = { awemeId: '7300000000000000001', desc: '作品1', video: {}, authorInfo: { nickname: '作者' } };
-  const res = await downloader.download_one_url('https://v3-web.douyinvod.com/x.mp4', '作品1.mp4', {
+  const res = await downloader.eagle_push('https://v3-web.douyinvod.com/x.mp4', '作品1.mp4', {
     media,
     mediaType: 'video',
     downloaderOverride: 'eagle',
@@ -760,7 +760,7 @@ test('严格顺序关闭时不再等入库（推送更快，但 Eagle 顺序不�
   const sb = runUserscript({ gm });
   const downloader = sb.__dyPush.downloadManager().mediaHandler.downloader;
   const media = { awemeId: '7300000000000000002', desc: '作品2', video: {}, authorInfo: { nickname: '作者' } };
-  await downloader.download_one_url('https://v3-web.douyinvod.com/y.mp4', '作品2.mp4', {
+  await downloader.eagle_push('https://v3-web.douyinvod.com/y.mp4', '作品2.mp4', {
     media,
     mediaType: 'video',
     downloaderOverride: 'eagle'
@@ -782,7 +782,7 @@ test('严格顺序：素材一入队就查得到、但 size 还是 0 时，不�
   sb.setTimeout = (fn) => { fn(); return 1; };
   const downloader = sb.__dyPush.downloadManager().mediaHandler.downloader;
   const push = (id, name) =>
-    downloader.download_one_url('https://v3-web.douyinvod.com/' + id + '.mp4', name + '.mp4', {
+    downloader.eagle_push('https://v3-web.douyinvod.com/' + id + '.mp4', name + '.mp4', {
       media: { awemeId: id, desc: name, video: {}, authorInfo: { nickname: '作者' } },
       mediaType: 'video',
       downloaderOverride: 'eagle',
@@ -812,7 +812,7 @@ test('严格顺序：Eagle 的 size 一直是 0 时也不能把整批卡在「�
   };
   sb.setTimeout = (fn) => { fn(); return 1; };
   const downloader = sb.__dyPush.downloadManager().mediaHandler.downloader;
-  const res = await downloader.download_one_url('https://v3-web.douyinvod.com/z.mp4', '作品Z.mp4', {
+  const res = await downloader.eagle_push('https://v3-web.douyinvod.com/z.mp4', '作品Z.mp4', {
     media: { awemeId: '7300000000000000201', desc: '作品Z', video: {}, authorInfo: { nickname: '作者' } },
     mediaType: 'video',
     downloaderOverride: 'eagle',
@@ -821,6 +821,30 @@ test('严格顺序：Eagle 的 size 一直是 0 时也不能把整批卡在「�
   assert.equal(res.ok, true, '素材已在库里就该继续，不能挂死');
   assert.equal(state.addCalls, 1);
   assert.ok(state.lookupCalls >= 2, '应查询过（实际 ' + state.lookupCalls + ' 次）');
+});
+
+test('图集多条素材共用同一批次号，一条作品只累计一次推送', async () => {
+  const { state, gm } = makeFakeEagle();
+  const sb = runUserscript({ gm });
+  const media = {
+    awemeId: '7300000000000000301',
+    desc: '图集作品',
+    authorInfo: { nickname: '作者' },
+    images: [
+      { urlList: ['https://p3.douyinpic.com/a.jpg'] },
+      { urlList: ['https://p3.douyinpic.com/b.jpg'] }
+    ]
+  };
+  const res = await sb.__dyPush.downloadManager().mediaHandler._download_media_logic(media, {
+    toast: { update: () => {} },
+    toastPrefix: '批量推送',
+    alertOnFail: false
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.saved, 2);
+  assert.equal(state.addCalls, 2);
+  const record = sb.__dyPush.get(media.awemeId);
+  assert.equal(record.pushCount, 1);
 });
 
 test('主页筛选：条件叠加 / 全量重算 / 重置', () => {
@@ -937,7 +961,7 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
     ['_download_media_logic 的解构行（曾因误删导致推送全废）',
       'const { toastTarget = null, toast = null, toastPrefix = "", alertOnFail = true, downloaderOverride = "" } = options;'],
     ['推送入口 eagle_push', 'async eagle_push(url, filename_input, options = {}) {'],
-    ['推送分发路径（统一进入 eagle_push）', 'return this.eagle_push(url, filename_input, options);'],
+    ['图集直接推送 Eagle', 'this.downloader.eagle_push(job.urls[0], job.name, {'],
     ['卡片注入幂等类名', 'this.feed_card_selector_cls = "dy-dl-feed-selector"'],
     ['推送记录写入点', 'PushHistory.record(media, options.mediaType'],
     ['记录配置读取函数', 'function readPushCfg()'],
@@ -975,7 +999,6 @@ test('源码关键片段完整性（防止补丁误删既有代码）', () => {
     ['压缩模式 CSS 规则', '.dy-dl-feed-filtered.dy-dl-feed-compact{display:none !important;}'],
     ['压缩模式连带收起列表项（li 定宽占位补位修正）', 'dy-dl-feed-filtered-item'],
     ['压缩模式列表项 CSS 规则', '.dy-dl-feed-filtered-item{display:none !important;}'],
-    ['列表项查找方法', '_filterItemOf(card) {'],
     ['列表项整链查找方法', '_filterItemChain(card) {'],
     ['列表容器查找方法', '_filterFlowContainer(card) {'],
     ['容器排版接管方法', '_syncFlowContainer(container) {'],

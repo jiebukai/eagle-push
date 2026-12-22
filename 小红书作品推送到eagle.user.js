@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小红书作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.4.0
+// @version      2.0.0
 // @description  小红书作品（图文/视频）推送到 Eagle 素材库，可选目标文件夹与标签；支持手动输入标签、快捷键、可拖动悬浮按钮、下载当前作品
 // @author       jiebukai
 // @match        *://www.xiaohongshu.com/explore*
@@ -176,9 +176,6 @@
       if (Date.now() >= deadline) break;
       await sleep(120);
     }
-    if (note && (!expected || !actual || actual === expected)) {
-      return { note, stale: false, expected, actual };
-    }
     // note 有值但对不上 → 真的是「还在切换」；note 为空 → 是「没读到数据」，
     // 两者提示语不同，别把「刷新页面」的场景说成「等一秒」。
     return { note: null, stale: Boolean(note), expected, actual };
@@ -224,16 +221,18 @@
     return urls;
   };
 
+  const pickBestVideoStream = (note) => {
+    const streams = Object.values(note?.video?.media?.stream || {}).flat();
+    return streams.sort((a, b) => (Number(b?.height) || 0) - (Number(a?.height) || 0))[0] || null;
+  };
+
   /** 视频作品的视频直链（优先 originVideoKey，再退回到最高分辨率的 stream） */
   const buildVideoUrls = (note) => {
     try {
       const key = note?.video?.consumer?.originVideoKey;
       const videoHost = currentSite === 'rednote' ? 'sns-video-bd.rednotecdn.com' : 'sns-video-bd.xhscdn.com';
       if (key) return [`https://${videoHost}/${String(key).replace(/^\/+/, '')}`];
-      const streams = Object.values(note?.video?.media?.stream || {}).flat();
-      if (streams.length === 0) return [];
-      streams.sort((a, b) => (Number(b?.height) || 0) - (Number(a?.height) || 0));
-      const best = streams[0];
+      const best = pickBestVideoStream(note);
       const url = (Array.isArray(best?.backupUrls) && best.backupUrls[0]) || best?.masterUrl;
       return url ? [url] : [];
     } catch (err) {
@@ -252,10 +251,7 @@
       const video = note?.video || {};
       let best = null;
       try {
-        const streams = Object.values(video?.media?.stream || {}).flat();
-        if (streams.length > 0) {
-          best = streams.slice().sort((a, b) => (Number(b?.height) || 0) - (Number(a?.height) || 0))[0];
-        }
+        best = pickBestVideoStream(note);
       } catch (err) {
         log.debug('read video streams failed', err);
       }
@@ -327,8 +323,6 @@
   const buildWebsite = (note) => {
     const id = getNoteId(note);
     if (id) return `https://www.${currentSite}.com/explore/${id}`;
-    const fromUrl = getCurrentNoteId();
-    if (fromUrl) return `https://www.${currentSite}.com/explore/${fromUrl}`;
     return location.href.split('?')[0];
   };
 
@@ -577,28 +571,25 @@
       return this.tagNames;
     },
 
-    /** 在文件夹树里按 id 找节点 */
-    findFolderById(nodes, id) {
-      const target = String(id || '');
-      if (!target) return null;
+    findFolder(nodes, test) {
       for (const node of Array.isArray(nodes) ? nodes : []) {
-        if (node.id === target) return node;
-        const found = this.findFolderById(node.children, target);
+        if (test(node)) return node;
+        const found = this.findFolder(node.children, test);
         if (found) return found;
       }
       return null;
     },
 
+    /** 在文件夹树里按 id 找节点 */
+    findFolderById(nodes, id) {
+      const target = String(id || '');
+      return target ? this.findFolder(nodes, (node) => node.id === target) : null;
+    },
+
     /** 在给定层级里按名字找文件夹 */
     findFolderByName(nodes, name) {
       const target = String(name || '').trim();
-      if (!target) return null;
-      for (const node of Array.isArray(nodes) ? nodes : []) {
-        if (String(node.name || '').trim() === target) return node;
-        const found = this.findFolderByName(node.children, target);
-        if (found) return found;
-      }
-      return null;
+      return target ? this.findFolder(nodes, (node) => String(node.name || '').trim() === target) : null;
     },
 
     async createFolder(name, parentId) {
@@ -874,6 +865,24 @@
 
   const SPLIT_PATTERN = /[,，、;；\n\r]+/;
 
+  /** 绑定弹层的 Esc 与点击遮罩关闭，返回统一的 close */
+  const bindModalClose = (root, overlay) => {
+    const close = () => {
+      root.remove();
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.stopPropagation();
+      close();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay) close();
+    });
+    return close;
+  };
+
   /**
    * 打开 Eagle 选择弹层
    * options: { mode: 'tag' | 'folder', onChange: (patch) => void }
@@ -893,18 +902,7 @@
     root.appendChild(overlay);
     overlay.appendChild(panel);
     document.body.appendChild(root);
-
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root, overlay);
 
     // 弹层内部的选中状态（手动新增的标签要立刻可见）
     let localTags = Array.isArray(config.tags) ? [...config.tags] : [];
@@ -1118,10 +1116,6 @@
       });
     }
 
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) close();
-    });
-
     render();
     Promise.all([eagle.getFolders(), eagle.getTags()])
       .then((result) => {
@@ -1154,18 +1148,7 @@
     overlay.appendChild(box);
     root.appendChild(overlay);
     document.body.appendChild(root);
-
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root, overlay);
 
     const head = document.createElement('div');
     head.className = 'xhs-eagle-modal-head';
@@ -1309,10 +1292,6 @@
     foot.appendChild(cancelBtn);
     foot.appendChild(saveBtn);
     box.appendChild(foot);
-
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) close();
-    });
   };
 
   // ╔════════════════════════════════════════════════════════════╗
@@ -1373,18 +1352,7 @@
     overlay.appendChild(box);
     root.appendChild(overlay);
     document.body.appendChild(root);
-
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root, overlay);
 
     const head = document.createElement('div');
     head.className = 'xhs-eagle-modal-head';
@@ -1529,10 +1497,6 @@
     closeBtn.addEventListener('click', close);
     foot.appendChild(closeBtn);
     box.appendChild(foot);
-
-    overlay.addEventListener('click', (ev) => {
-      if (ev.target === overlay) close();
-    });
   };
 
   // ╔════════════════════════════════════════════════════════════╗
@@ -1554,9 +1518,7 @@
         name,
         website,
         annotation,
-        fileType: video ? 'video' : 'image',
-        index,
-        dedupeTag: `xhs:${getNoteId(note)}:${index}:${video ? 'video' : 'image'}`
+        fileType: video ? 'video' : 'image'
       };
     });
   };
@@ -1663,7 +1625,7 @@
     return { ok: failed === 0, saved, skipped, failed, unconfirmed };
   };
 
-  const downloadViaGM = (url, name) => new Promise((resolve, reject) => {
+  const downloadViaGM = (url) => new Promise((resolve, reject) => {
     GM_xmlhttpRequest({
       method: 'GET',
       url,
@@ -1723,7 +1685,7 @@
     showToast(`正在下载（共 ${tasks.length} 个文件）...`, 60000);
     for (const task of tasks) {
       try {
-        const blob = await downloadViaGM(task.url, task.name);
+        const blob = await downloadViaGM(task.url);
         saveBlob(blob, `${task.name}.${fileExt(task)}`);
         saved += 1;
         // 下载不经 Eagle、是浏览器直连 CDN，这才是风控敏感面：每 3 张歇 100ms 缓一缓
@@ -1820,6 +1782,18 @@
     return btn;
   };
 
+  const runBusy = async (fn) => {
+    if (busy) return;
+    busy = true;
+    renderPanel();
+    try {
+      await fn();
+    } finally {
+      busy = false;
+      renderPanel();
+    }
+  };
+
   const renderPanel = () => {
     if (!cardEl) return;
     const note = getNote(false);
@@ -1908,30 +1882,10 @@
     // 第三行：存当前作品到 Eagle / 下载当前作品
     const rowAction = document.createElement('div');
     rowAction.className = 'xhs-eagle-row';
-    const pushBtn = makeButton(busy ? '推送中...' : '存当前作品到 Eagle', 'xhs-eagle-primary', async () => {
-      if (busy) return;
-      busy = true;
-      renderPanel();
-      try {
-        await pushCurrentToEagle();
-      } finally {
-        busy = false;
-        renderPanel();
-      }
-    });
+    const pushBtn = makeButton(busy ? '推送中...' : '存当前作品到 Eagle', 'xhs-eagle-primary', () => runBusy(pushCurrentToEagle));
     pushBtn.disabled = busy;
     rowAction.appendChild(pushBtn);
-    const downloadBtn = makeButton(busy ? '处理中...' : '下载当前作品', 'xhs-eagle-mini', async () => {
-      if (busy) return;
-      busy = true;
-      renderPanel();
-      try {
-        await downloadCurrent();
-      } finally {
-        busy = false;
-        renderPanel();
-      }
-    });
+    const downloadBtn = makeButton(busy ? '处理中...' : '下载当前作品', 'xhs-eagle-mini', () => runBusy(downloadCurrent));
     downloadBtn.disabled = busy;
     rowAction.appendChild(downloadBtn);
     eagleBox.appendChild(rowAction);
@@ -2094,15 +2048,8 @@
     hotkeyDisposers.forEach((dispose) => dispose());
     hotkeyDisposers = [];
     if (config.enableShortcuts === false) return;
-    if (config.shortcutPush) {
-      hotkeyDisposers.push(addHotkey(config.shortcutPush, () => {
-        pushCurrentToEagle().then();
-      }));
-    }
-    if (config.shortcutDownload) {
-      hotkeyDisposers.push(addHotkey(config.shortcutDownload, () => {
-        downloadCurrent().then();
-      }));
+    for (const [shortcut, action] of [[config.shortcutPush, pushCurrentToEagle], [config.shortcutDownload, downloadCurrent]]) {
+      if (shortcut) hotkeyDisposers.push(addHotkey(shortcut, () => { action().then(); }));
     }
   };
 

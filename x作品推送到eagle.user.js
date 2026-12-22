@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         x作品推送到eagle
 // @namespace    https://github.com/jiebukai/eagle-push
-// @version      1.11.1
+// @version      2.0.0
 // @description  X（x.com，原 Twitter）作品（图片/视频/GIF）推送到 Eagle 素材库：批量面板（滚动加载/快速 API/已推送媒体状态/暂停续传）、目标文件夹与标签
 // @author       jiebukai
 // @match        https://x.com/*
@@ -724,11 +724,13 @@
     return null;
   };
 
+  const resolvePhotoExt = (parsed) => parsed.ext || ((parsed.query.match(/format=([a-z0-9]{2,5})/i) || [])[1] || 'jpg');
+
   /** 规整为「base.扩展名」形态（parsePhotoUrl 分支 A 一定能再次解析），无扩展名时取查询串 format，再退 jpg */
   const canonicalPhotoUrl = (raw) => {
     const parsed = parsePhotoUrl(raw);
     if (!parsed) return '';
-    const ext = parsed.ext || ((parsed.query.match(/format=([a-z0-9]{2,5})/i) || [])[1] || 'jpg');
+    const ext = resolvePhotoExt(parsed);
     return `${parsed.base}.${ext}`;
   };
 
@@ -977,7 +979,7 @@
   const buildPhotoUrl = (item) => {
     const parsed = parsePhotoUrl(String(item?.media_url_https || item?.media_url || '').trim());
     if (!parsed) return '';
-    const baseExt = parsed.ext || ((parsed.query.match(/format=([a-z0-9]{2,5})/i) || [])[1] || 'jpg');
+    const baseExt = resolvePhotoExt(parsed);
     if (String(item?.type || '') === 'animated_gif') return `${parsed.base}?format=${baseExt}&name=orig`;
     const format = String(config.imageFormat || 'orig').toLowerCase();
     const ext = format === 'jpeg' ? 'jpg' : (['jpg', 'png', 'webp'].includes(format) ? format : baseExt);
@@ -2055,6 +2057,22 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
 
   const SPLIT_PATTERN = /[,，、;；\n\r]+/;
 
+  /** 弹层打开时监听 Esc 关闭；返回的 close 负责移除遮罩与监听。 */
+  const bindModalClose = (root) => {
+    const close = () => {
+      root.remove();
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        close();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return close;
+  };
+
   /**
    * 打开 Eagle 选择弹层（暂选 + 保存两段式，与小红书 1.3.1 起一致）
    * options: { mode: 'tag' | 'folder', onChange: (patch) => void }
@@ -2075,17 +2093,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     overlay.appendChild(panel);
     document.body.appendChild(root);
 
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root);
 
     // 弹层内部的选中状态（手动新增的标签要立刻可见）
     let localTags = Array.isArray(config.tags) ? [...config.tags] : [];
@@ -2339,17 +2347,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     root.appendChild(overlay);
     document.body.appendChild(root);
 
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root);
 
     const head = document.createElement('div');
     head.className = 'x-eagle-modal-head';
@@ -2743,17 +2741,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     root.appendChild(overlay);
     document.body.appendChild(root);
 
-    const close = () => {
-      root.remove();
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation();
-        close();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
+    const close = bindModalClose(root);
 
     const head = document.createElement('div');
     head.className = 'x-eagle-modal-head';
@@ -2811,7 +2799,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       addKV('作者', handle ? `${display ? display + ' ' : ''}(@${handle})` : '');
       addKV('发布时间', tweet.createdAt || '');
       if (tweet.isRetweet && tweet.retweetOf) addKV('转发自', '@' + tweet.retweetOf);
-      addKV('标签', tweetHashtags(tweet).length > 0 ? tweetHashtags(tweet).map((tag) => `#${tag}`).join(' ') : '');
+      addKV('标签', tweetHashtags(tweet).map((tag) => `#${tag}`).join(' '));
       addKV('赞 / 收藏 / 评论 / 转推', [counts.likes, counts.bookmarks, counts.replies, counts.retweets]
         .map((value) => (value === undefined || value === null || value === '' ? '-' : value)).join(' / '));
       addKV('浏览量', counts.views);
@@ -2929,6 +2917,52 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     });
   };
 
+  const shouldSkipExistingBridgeTask = async (task, warnings) => {
+    if (config.skipExisting === false) return false;
+    try {
+      return await eagle.findExisting(task, { fresh: true });
+    } catch (err) {
+      const warning = '原生 Eagle API 查重不可用，本次下载桥模式已跳过查重并继续推送（可能重复入库）';
+      if (!warnings.includes(warning)) warnings.push(warning);
+      log.warn(warning, { code: err && err.code, message: String((err && err.message) || err) });
+      return false;
+    }
+  };
+
+  const reportBridgeProgress = (opts, progress, bridgeInfo) => {
+    if (typeof opts.onProgress !== 'function') return;
+    try {
+      if (bridgeInfo) progress.bridge = Object.assign({}, bridgeInfo);
+      opts.onProgress(progress);
+    } catch (err) {
+      log.debug('bridge push progress failed', err);
+    }
+  };
+
+  const showBridgeProgress = (silent, processed, total, info) => {
+    if (silent) return;
+    showToast(`正在通过下载桥推送到 Eagle（已完成 ${processed}/${total}，当前：${formatBridgeTaskProgress(info)}）...`, 60000);
+  };
+
+  const showBridgePushSummary = ({ silent, saved, skipped, failed, stopped, firstError, warnings }) => {
+    if (silent) return;
+    const parts = [];
+    if (saved > 0) parts.push(`${saved} 成功`);
+    if (skipped > 0) parts.push(`${skipped} 跳过`);
+    if (failed > 0) parts.push(`${failed} 失败`);
+    const summary = parts.length > 0 ? parts.join('，') : '未处理任何任务';
+    const warningText = warnings.length > 0 ? `；提示：${warnings.join('；')}` : '';
+    if (stopped) {
+      showToast(`⚠️ 下载桥推送已停止：${summary}${failed > 0 ? `；${firstError || '未知原因'}` : ''}${warningText}`, 10000);
+    } else if (failed > 0 && saved === 0) {
+      showToast(`❌ 下载桥推送失败：${summary}；${firstError || '未知原因'}${warningText}`, 10000);
+    } else if (failed > 0) {
+      showToast(`⚠️ 下载桥部分完成：${summary}；失败原因：${firstError || '未知'}${warningText}`, 10000);
+    } else {
+      showToast(`✅ 下载桥处理完成：${summary}${warningText}`, 4000);
+    }
+  };
+
   /**
    * 下载桥模式：逐个媒体提交并轮询到插件确认 done。只有 done 才计入已入库；
    * 不复用原直推的下载与入库确认。
@@ -2948,18 +2982,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     const errors = [];
     const warnings = preWarning ? [String(preWarning)] : [];
     const emitProgress = (bridgeInfo) => {
-      if (typeof opts.onProgress !== 'function') return;
-      try {
-        const progress = { done: processed, total, saved, skipped, failed, stopped: false };
-        if (bridgeInfo) progress.bridge = Object.assign({}, bridgeInfo);
-        opts.onProgress(progress);
-      } catch (err) {
-        log.debug('bridge push progress failed', err);
-      }
-    };
-    const showBridgeProgress = (info) => {
-      if (silent) return;
-      showToast(`正在通过下载桥推送到 Eagle（已完成 ${processed}/${total}，当前：${formatBridgeTaskProgress(info)}）...`, 60000);
+      reportBridgeProgress(opts, { done: processed, total, saved, skipped, failed, stopped: false }, bridgeInfo);
     };
     if (!silent) showToast(`正在通过下载桥推送到 Eagle（0/${total}）...`, 60000);
     for (const task of tasks) {
@@ -2975,16 +2998,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       try {
         const invalid = validateBridgeTaskUrl(task && task.url);
         if (invalid) throw createBridgeError(`下载地址校验失败：${invalid.message}`, { code: invalid.code });
-        let shouldSkip = false;
-        if (config.skipExisting !== false) {
-          try {
-            shouldSkip = await eagle.findExisting(task, { fresh: true });
-          } catch (err) {
-            const warning = '原生 Eagle API 查重不可用，本次下载桥模式已跳过查重并继续推送（可能重复入库）';
-            if (!warnings.includes(warning)) warnings.push(warning);
-            log.warn(warning, { code: err && err.code, message: String((err && err.message) || err) });
-          }
-        }
+        const shouldSkip = await shouldSkipExistingBridgeTask(task, warnings);
         if (shouldSkip) {
           skipped += 1;
           skippedTasks.push(task);
@@ -3003,7 +3017,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
             const info = getBridgeTaskProgress(Object.assign({}, state, { id: taskId }));
             currentInfo = info;
             emitProgress(info);
-            showBridgeProgress(info);
+            showBridgeProgress(silent, processed, total, info);
             if (status === 'done') {
               if (!state.itemId) {
                 throw createBridgeError('下载桥把任务标记为 done，但没有返回 itemId，无法确认已入库；请查看插件状态和 Eagle 素材库', {
@@ -3083,23 +3097,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     }
     const doneTasks = committed.concat(skippedTasks);
     if (doneTasks.length > 0) recordPushedTasks(tweet, doneTasks);
-    if (!silent) {
-      const parts = [];
-      if (saved > 0) parts.push(`${saved} 成功`);
-      if (skipped > 0) parts.push(`${skipped} 跳过`);
-      if (failed > 0) parts.push(`${failed} 失败`);
-      const summary = parts.length > 0 ? parts.join('，') : '未处理任何任务';
-      const warningText = warnings.length > 0 ? `；提示：${warnings.join('；')}` : '';
-      if (stopped) {
-        showToast(`⚠️ 下载桥推送已停止：${summary}${failed > 0 ? `；${firstError || '未知原因'}` : ''}${warningText}`, 10000);
-      } else if (failed > 0 && saved === 0) {
-        showToast(`❌ 下载桥推送失败：${summary}；${firstError || '未知原因'}${warningText}`, 10000);
-      } else if (failed > 0) {
-        showToast(`⚠️ 下载桥部分完成：${summary}；失败原因：${firstError || '未知'}${warningText}`, 10000);
-      } else {
-        showToast(`✅ 下载桥处理完成：${summary}${warningText}`, 4000);
-      }
-    }
+    showBridgePushSummary({ silent, saved, skipped, failed, stopped, firstError, warnings });
     return {
       ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks,
       stopped, processed, total, bridge: true, firstError, errors, warnings
@@ -3125,18 +3123,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     const errors = [];
     const warnings = preWarning ? [String(preWarning)] : [];
     const emitProgress = (bridgeInfo) => {
-      if (typeof opts.onProgress !== 'function') return;
-      try {
-        const progress = { done: processed, total, saved, skipped, failed, stopped: false };
-        if (bridgeInfo) progress.bridge = Object.assign({}, bridgeInfo);
-        opts.onProgress(progress);
-      } catch (err) {
-        log.debug('bridge push progress failed', err);
-      }
-    };
-    const showBridgeProgress = (info) => {
-      if (silent) return;
-      showToast(`正在通过下载桥推送到 Eagle（已完成 ${processed}/${total}，当前：${formatBridgeTaskProgress(info)}）...`, 60000);
+      reportBridgeProgress(opts, { done: processed, total, saved, skipped, failed, stopped: false }, bridgeInfo);
     };
     const serializeFailure = (err, taskId) => {
       const failure = formatBridgeError(err, taskId);
@@ -3153,23 +3140,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
       const skippedTasks = outcomes.filter((outcome) => outcome && outcome.type === 'skipped').map((outcome) => outcome.task);
       const doneTasks = committed.concat(skippedTasks);
       if (doneTasks.length > 0) recordPushedTasks(tweet, doneTasks);
-      if (!silent) {
-        const parts = [];
-        if (saved > 0) parts.push(`${saved} 成功`);
-        if (skipped > 0) parts.push(`${skipped} 跳过`);
-        if (failed > 0) parts.push(`${failed} 失败`);
-        const summary = parts.length > 0 ? parts.join('，') : '未处理任何任务';
-        const warningText = warnings.length > 0 ? `；提示：${warnings.join('；')}` : '';
-        if (stopped) {
-          showToast(`⚠️ 下载桥推送已停止：${summary}${failed > 0 ? `；${firstError || '未知原因'}` : ''}${warningText}`, 10000);
-        } else if (failed > 0 && saved === 0) {
-          showToast(`❌ 下载桥推送失败：${summary}；${firstError || '未知原因'}${warningText}`, 10000);
-        } else if (failed > 0) {
-          showToast(`⚠️ 下载桥部分完成：${summary}；失败原因：${firstError || '未知'}${warningText}`, 10000);
-        } else {
-          showToast(`✅ 下载桥处理完成：${summary}${warningText}`, 4000);
-        }
-      }
+      showBridgePushSummary({ silent, saved, skipped, failed, stopped, firstError, warnings });
       return {
         ok: failed === 0 && !stopped, saved, skipped, failed, unconfirmed: 0, committed, doneTasks,
         stopped, processed, total, bridge: true, firstError, errors, warnings
@@ -3190,16 +3161,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
         stopped = true;
         break;
       }
-      let shouldSkip = false;
-      if (config.skipExisting !== false) {
-        try {
-          shouldSkip = await eagle.findExisting(task, { fresh: true });
-        } catch (err) {
-          const warning = '原生 Eagle API 查重不可用，本次下载桥模式已跳过查重并继续推送（可能重复入库）';
-          if (!warnings.includes(warning)) warnings.push(warning);
-          log.warn(warning, { code: err && err.code, message: String((err && err.message) || err) });
-        }
-      }
+      const shouldSkip = await shouldSkipExistingBridgeTask(task, warnings);
       if (shouldSkip) {
         skipped += 1;
         processed += 1;
@@ -3255,7 +3217,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
           const info = getBridgeTaskProgress(Object.assign({}, state, { id: taskId }));
           latestInfo = info;
           emitProgress(info);
-          showBridgeProgress(info);
+          showBridgeProgress(silent, processed, total, info);
           if (status === 'done') {
             if (!state.itemId) {
               throw createBridgeError('下载桥把任务标记为 done，但没有返回 itemId，无法确认已入库；请查看插件状态和 Eagle 素材库', {
@@ -3965,7 +3927,7 @@ article.x-eagle-jump-focus{outline:2px solid rgba(29,155,240,0.9);outline-offset
     if (mediaIsVideo(item)) return String(item.media_url_https || item.preview_image_url || '');
     const parsed = parsePhotoUrl(String(item.media_url_https || item.media_url || ''));
     if (!parsed) return '';
-    const ext = parsed.ext || ((parsed.query.match(/format=([a-z0-9]{2,5})/i) || [])[1] || 'jpg');
+    const ext = resolvePhotoExt(parsed);
     return `${parsed.base}?format=${ext}&name=small`;
   };
 
